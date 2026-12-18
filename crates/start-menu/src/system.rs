@@ -551,6 +551,32 @@ pub fn shell_menu_message(msg: u32, w: windows::Win32::Foundation::WPARAM, l: wi
     None
 }
 
+/// Whether DWM keeps the window out of sight (cloaked): it is still composed, but not seen.
+pub fn cloaked(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut value = 0u32;
+    // SAFETY: reading a 4-byte attribute into a local.
+    let read = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut value).cast(), 4) };
+    read.is_ok() && value != 0
+}
+
+/// Shows a window so that it is never seen before it is drawn: it is cloaked (DWM composes it
+/// but keeps it out of sight), shown by `show`, drawn by `draw`, then uncloaked, so its first
+/// visible frame is complete instead of an empty backdrop or what it showed last time.
+pub fn show_drawn(hwnd: HWND, show: impl FnOnce(), draw: impl FnOnce()) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let cloak = |on: bool| {
+        let value: i32 = on.into();
+        // SAFETY: valid window; the value lives for the call. If cloaking is refused, the
+        // window is simply shown as before.
+        let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const value).cast(), 4) };
+    };
+    cloak(true);
+    show();
+    draw();
+    cloak(false);
+}
+
 /// A window handle that may cross threads (only ever used to post messages).
 #[derive(Debug, Clone, Copy)]
 pub struct WindowHandle(pub isize);

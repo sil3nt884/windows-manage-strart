@@ -24,7 +24,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
+    ValidateRect,
+};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -430,7 +433,14 @@ impl Ui {
         self.relayout();
     }
 
+    /// Draws the menu, again at once on a new device if the frame was lost with the old one.
     fn render(&mut self) {
+        draw_retrying(|| self.draw_frame());
+    }
+
+    /// Draws one frame; false when it could not be drawn (no render target, or the device was
+    /// lost: the target is dropped and made again next time).
+    fn draw_frame(&mut self) -> bool {
         let scale = self.scale();
         if self.target.is_none() {
             let mut rc = RECT::default();
@@ -451,7 +461,7 @@ impl Ui {
             self.bitmaps.clear();
             self.picture = None;
         }
-        let Some(target) = self.target.clone() else { return };
+        let Some(target) = self.target.clone() else { return false };
         let pal = self.palette();
         let picture = match (&self.picture, self.loaded.as_ref().and_then(|l| l.picture.as_ref())) {
             (Some(b), _) => Some(b.clone()),
@@ -505,9 +515,11 @@ impl Ui {
             target.EndDraw(None, None)
         };
         if result.is_err() {
-            // The device was lost (driver update, remote session): start over next frame.
+            // The device was lost (sleep, a driver update, a remote session).
             self.target = None;
+            return false;
         }
+        true
     }
 
     fn row_screen_rect(&self, i: usize) -> RECT {
@@ -601,20 +613,40 @@ fn show_menu() {
         return;
     };
     let (hwnd, (x, y, w, h)) = geometry;
+    with_ui(|ui| {
+        ui.visible = true;
+        ui.caret = true;
+    });
+    // Drawn before it is seen: otherwise the menu would open as an empty backdrop until its
+    // first paint, longer on the first open (the graphics device is made then) or after sleep.
+    system::show_drawn(
+        hwnd,
+        // SAFETY: valid window.
+        || unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        },
+        || {
+            with_ui(Ui::render);
+            // SAFETY: valid window; what was just drawn needs no second paint.
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+        },
+    );
     // SAFETY: valid window.
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
         bring_to_front(hwnd);
         SetTimer(Some(hwnd), CARET_TIMER, GetCaretBlinkTime(), None);
     }
     with_ui(|ui| {
-        ui.visible = true;
         // SAFETY: plain call.
         ui.activated = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == ui.hwnd;
-        ui.caret = true;
-        ui.invalidate();
     });
+}
+
+/// Draws a frame, and once more if it was lost with the graphics device, so the menu is not
+/// left empty until something else redraws it; a second loss waits for the next redraw.
+fn draw_retrying(mut draw: impl FnMut() -> bool) -> bool {
+    draw() || draw()
 }
 
 /// Makes the menu the foreground window. The hotkey grants that right; when the menu is opened
@@ -1411,6 +1443,8 @@ pub fn run(options: Options) -> Result<(), String> {
         let px = (32.0 * ui.scale()).round() as u32;
         ui.reload_if_old(px.max(32));
         ui.refresh_lists();
+        // Make the graphics device now (drawing the hidden window), not when the menu first opens.
+        ui.render();
     });
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1565,6 +1599,28 @@ pub fn preview(path: &std::path::Path, o: PreviewOptions) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_lost_with_the_device_is_drawn_again_at_once_but_not_forever() {
+        let mut calls = 0;
+        assert!(draw_retrying(|| {
+            calls += 1;
+            calls == 2
+        }));
+        assert_eq!(calls, 2, "drawn again on a new device");
+        let mut calls = 0;
+        assert!(!draw_retrying(|| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 2, "gives up after the second loss; the next redraw tries again");
+        let mut calls = 0;
+        assert!(draw_retrying(|| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn the_program_list_is_read_once_then_again_only_when_a_minute_old() {

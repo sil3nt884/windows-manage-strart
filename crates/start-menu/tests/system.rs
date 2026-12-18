@@ -63,3 +63,63 @@ fn the_menu_draws_into_an_image_in_both_themes() {
         assert!(bytes.len() > 10_000, "{name}: {} bytes", bytes.len());
     }
 }
+
+#[test]
+fn a_window_is_shown_only_once_it_is_drawn() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, RegisterClassExW, SW_SHOWNA, ShowWindow, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::core::w;
+    unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        // SAFETY: the default handling of this test window's messages.
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    // SAFETY: a test window of this test's own class, off screen and never activated; destroyed below.
+    let hwnd = unsafe {
+        let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance.into(),
+            lpszClassName: w!("WindowsManager.StartMenu.ShowTest"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.lpszClassName, w!(""), WS_POPUP, -32000, -32000, 10, 10, None, None, Some(instance.into()), None)
+            .unwrap()
+    };
+    // Really drawn with Direct2D, as the menu draws: hidden (the menu makes its device then) and cloaked.
+    let draw = || -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+        use windows::Win32::Graphics::Direct2D::{D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1Factory};
+        // SAFETY: a factory and target for the test window, drawn once and released.
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let props = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: D2D_SIZE_U { width: 10, height: 10 }, ..Default::default() };
+            let target = factory.CreateHwndRenderTarget(&Default::default(), &props)?;
+            target.BeginDraw();
+            target.Clear(None);
+            target.EndDraw(None, None)
+        }
+    };
+    let started = std::time::Instant::now();
+    draw().expect("drawn while hidden");
+    eprintln!("first Direct2D frame (factory, device and target made) in {:?}", started.elapsed());
+    let mut while_drawing = None;
+    // SAFETY: the test window above.
+    let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
+    system::show_drawn(
+        hwnd,
+        // SAFETY: as above.
+        || unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        },
+        || while_drawing = Some((visible(), system::cloaked(hwnd), draw().map_err(|e| e.message()))),
+    );
+    assert_eq!(while_drawing, Some((true, true, Ok(()))), "drawn while shown but kept out of sight");
+    assert!(visible() && !system::cloaked(hwnd), "in sight once drawn");
+    // SAFETY: as above.
+    unsafe { DestroyWindow(hwnd).unwrap() };
+}

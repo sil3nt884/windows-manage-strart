@@ -69,6 +69,15 @@ it. Design, verification and limitations: `09-start-menu.md`.
 
 ### Defects found and fixed during this phase
 
+* The Start menu sometimes opened as an empty backdrop for a moment. It was shown before it was
+  drawn: the first open made the graphics device after the window appeared (about 0.4 s on the
+  development computer, measured by `a_window_is_shown_only_once_it_is_drawn`), and a frame lost
+  with the device (after sleep, a driver update or a remote session) was not drawn again until
+  the caret blinked, about half a second later. The device is now made when the menu starts, the
+  window is cloaked while it is shown and drawn and uncloaked once drawn, and a lost frame is
+  drawn again at once on a new device. Before the program list has been read once after sign-in
+  (about 0.5 s warm, longer while Windows is still starting), the menu still opens with its pins
+  and places but without the frequently used list, the user's name and picture, and some icons.
 * Setup (`windows-manager-setup.exe`, `docs/10-installation-and-releases.md`) was run on the
   development computer over an existing installation started from a build folder: the programs
   went to Program Files, the service kept its registration with the new program path (running,
