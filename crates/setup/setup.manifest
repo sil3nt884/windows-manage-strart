@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="WindowsManager.Setup" version="0.1.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="WindowsManager.Setup" version="0.1.1.0" processorArchitecture="amd64"/>
   <description>Windows Manager setup</description>
 
   <!-- Setup writes to Program Files and HKEY_LOCAL_MACHINE and registers the service. -->

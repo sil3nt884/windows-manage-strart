@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "wm-apps"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "wm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "wm-database"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "wm-disk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "wm-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "rusqlite",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "wm-indexer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "rusqlite",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "wm-monitor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "wm-registry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "wm-removal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -552,11 +552,11 @@ dependencies = [
 
 [[package]]
 name = "wm-repo-policy"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "wm-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "regex",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "wm-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
  "wm-core",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "wm-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tempfile",
  "windows",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "wm-start"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tempfile",
  "windows",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "wm-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "wm-windows-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tempfile",
  "thiserror",
