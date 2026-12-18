@@ -21,6 +21,16 @@ the known limitations.
 | `docs/07-scanner-benchmarks.md` | scanner throughput, memory bound, method and conditions |
 | `docs/08-status-benchmarks-and-limitations.md` | release status, search benchmarks, security review, limitations |
 | `docs/09-start-menu.md` | the Start menu program: layout, how it opens, its search pipe, verification, limitations |
+| `docs/10-installation-and-releases.md` | what setup installs, updating and removing, building a release |
+
+## Installing
+
+Download `windows-manager-setup.exe` from the latest GitHub release and run it (Windows asks for
+administrator permission). It installs Windows Manager, the Start menu and the indexing service in
+`%ProgramFiles%\Windows Manager`: the service starts with Windows, the Start menu when anyone signs
+in, and Windows Manager is in the Start menu's programs. Run it again to update; remove it from
+Settings › Apps. The index and quarantine in `%ProgramData%\WindowsManager` are kept. The programs
+are not code-signed, so SmartScreen warns first. See `docs/10-installation-and-releases.md`.
 
 ## Using it
 
@@ -110,8 +120,11 @@ Requires Rust (stable, `x86_64-pc-windows-msvc`) and the Visual Studio C++ build
 ```
 cargo test --workspace
 cargo clippy --workspace --all-targets
-cargo build --release -p wm-ui -p wm-service
+cargo build --release -p wm-ui -p wm-start -p wm-service
 ```
+
+A release setup that carries the programs is built after them, with `WM_SETUP_PAYLOAD` naming
+their folder: see `docs/10-installation-and-releases.md`.
 
 The executables are in `target/x86_64-pc-windows-msvc/release/`. Both request administrator
 rights through their manifests and refuse to start without them. On first run they create
@@ -159,5 +172,6 @@ If the checkout lives in a very deep folder, linker output paths can exceed 260 
 | `wm-disk` | sizes, types, applications, empty folders, temporary files, duplicates, treemap layout |
 | `wm-service` | `windows-manager-svc.exe`: Windows service and console host |
 | `wm-ui` | `windows-manager.exe`: manifest, elevation gate, native Win32 interface |
+| `wm-setup` | `windows-manager-setup.exe`: installs, updates and removes the programs, the Start menu sign-in entry and the service |
 | `wm-start` | `windows-manager-start.exe`: the Start menu (unelevated) |
 | `wm-repo-policy` | fails `cargo test` on prohibited runtimes, invocations or dependencies |

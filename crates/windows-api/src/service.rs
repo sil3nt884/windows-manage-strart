@@ -7,7 +7,7 @@ use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, ENUM_SERVICE_TYPE,
     QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
     SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_DELAYED_AUTO_START_INFO, SERVICE_ERROR, SERVICE_NO_CHANGE,
-    SERVICE_QUERY_CONFIG, DeleteService, OpenSCManagerW, OpenServiceW,
+    SERVICE_QUERY_CONFIG, SERVICE_START_TYPE, DeleteService, OpenSCManagerW, OpenServiceW,
     QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
     SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
     SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
@@ -99,24 +99,69 @@ pub fn set_automatic_start(name: &str) -> Result<(), OsError> {
     Ok(())
 }
 
-/// How a service starts: `None` if it is not installed, else (starts with Windows, delayed).
-pub fn start_settings(name: &str) -> Result<Option<(bool, bool)>, OsError> {
-    let scm = manager(SC_MANAGER_CONNECT)?;
+/// Opens a service to read its configuration; `None` if it is not installed.
+fn open_for_query(scm: &Sc, name: &str) -> Result<Option<Sc>, OsError> {
     let n = wide::WideZ::new(name);
     // SAFETY: NUL-terminated name.
-    let svc = match unsafe { OpenServiceW(scm.0, n.as_pcwstr(), SERVICE_QUERY_CONFIG) } {
-        Ok(h) => Sc(h),
-        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => return Ok(None),
-        Err(e) => return Err(OsError::new("OpenServiceW", e)),
-    };
+    match unsafe { OpenServiceW(scm.0, n.as_pcwstr(), SERVICE_QUERY_CONFIG) } {
+        Ok(h) => Ok(Some(Sc(h))),
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => Ok(None),
+        Err(e) => Err(OsError::new("OpenServiceW", e)),
+    }
+}
+
+/// Reads a service's configuration and passes it to `read` while its strings are alive.
+fn with_config<T>(svc: &Sc, read: impl FnOnce(&QUERY_SERVICE_CONFIGW) -> T) -> Result<T, OsError> {
     // The configuration is followed by its strings; 8 KiB holds any of them (aligned for the structure).
     let mut buffer = vec![0u64; 1024];
     let mut needed = 0u32;
     // SAFETY: valid handle; the buffer is as large as stated and aligned for the structure.
     unsafe { QueryServiceConfigW(svc.0, Some(buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()), 8192, &mut needed) }
         .context("QueryServiceConfigW")?;
-    // SAFETY: filled by the call above.
-    let automatic = unsafe { (*buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()).dwStartType } == SERVICE_AUTO_START;
+    // SAFETY: filled by the call above; its string pointers point into `buffer`, alive here.
+    Ok(read(unsafe { &*buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() }))
+}
+
+/// The complete command line Windows runs for a service; `None` if it is not installed.
+pub fn command_line(name: &str) -> Result<Option<String>, OsError> {
+    let scm = manager(SC_MANAGER_CONNECT)?;
+    let Some(svc) = open_for_query(&scm, name)? else { return Ok(None) };
+    // SAFETY: a NUL-terminated string inside the configuration buffer (or null).
+    with_config(&svc, |c| if c.lpBinaryPathName.is_null() { None } else { unsafe { c.lpBinaryPathName.to_string() }.ok() })
+}
+
+/// Changes the command line Windows runs for a service (a program moved to a new folder).
+/// Every other setting is left unchanged.
+pub fn set_command_line(name: &str, command_line: &str) -> Result<(), OsError> {
+    let scm = manager(SC_MANAGER_CONNECT)?;
+    let (n, c) = (wide::WideZ::new(name), wide::WideZ::new(command_line));
+    // SAFETY: NUL-terminated name; handle closed by Sc.
+    let svc = Sc(unsafe { OpenServiceW(scm.0, n.as_pcwstr(), SERVICE_CHANGE_CONFIG) }.context("OpenServiceW")?);
+    // SAFETY: valid handle; NUL-terminated command line; nothing else changes.
+    unsafe {
+        ChangeServiceConfigW(
+            svc.0,
+            ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+            SERVICE_START_TYPE(SERVICE_NO_CHANGE),
+            SERVICE_ERROR(SERVICE_NO_CHANGE),
+            c.as_pcwstr(),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    }
+    .context("ChangeServiceConfigW")
+}
+
+/// How a service starts: `None` if it is not installed, else (starts with Windows, delayed).
+pub fn start_settings(name: &str) -> Result<Option<(bool, bool)>, OsError> {
+    let scm = manager(SC_MANAGER_CONNECT)?;
+    let Some(svc) = open_for_query(&scm, name)? else { return Ok(None) };
+    let automatic = with_config(&svc, |c| c.dwStartType == SERVICE_AUTO_START)?;
+    let mut needed = 0u32;
     let mut delayed = SERVICE_DELAYED_AUTO_START_INFO::default();
     // SAFETY: valid handle; the structure's size is given.
     unsafe {

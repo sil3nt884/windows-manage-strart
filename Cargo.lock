@@ -580,6 +580,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wm-setup"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows",
+ "wm-core",
+ "wm-service",
+ "wm-start",
+ "wm-ui",
+ "wm-windows-api",
+]
+
+[[package]]
 name = "wm-start"
 version = "0.1.0"
 dependencies = [
