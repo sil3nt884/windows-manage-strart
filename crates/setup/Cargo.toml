@@ -23,7 +23,7 @@ wm-windows-api.workspace = true
 wm-service = { path = "../service" }
 wm-start = { path = "../start-menu" }
 wm-ui = { path = "../ui" }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile.workspace = true

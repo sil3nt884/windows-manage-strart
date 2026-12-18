@@ -176,19 +176,35 @@ fn uninstall(quiet: bool) -> Result<Option<String>, String> {
 }
 
 /// Asks the running Start menu and Windows Manager windows to close (each finishes what it is
-/// doing), and waits up to 15 seconds for them to go.
+/// doing), and waits up to 15 seconds for their programs to end: a Start menu started while the
+/// old one is still ending would find it running and leave.
 fn close_running() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     let classes: [PCWSTR; 2] = [wm_start::ui::CLASS, wm_ui::app::CLASS_NAME];
-    // SAFETY: looking up and posting to top-level windows by class.
-    let find = || classes.iter().filter_map(|c| unsafe { FindWindowW(*c, None) }.ok()).collect::<Vec<_>>();
-    for window in find() {
+    let mut processes = Vec::new();
+    for class in classes {
+        // SAFETY: looking up a top-level window by class.
+        let Ok(window) = (unsafe { FindWindowW(class, None) }) else { continue };
+        let mut pid = 0u32;
+        // SAFETY: a window handle just found; pid is written by the call.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        // SAFETY: a handle that only allows waiting for the process to end; closed below.
+        if let Ok(process) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            processes.push(process);
+        }
         // SAFETY: asking a window to close, as its close button does.
         let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !find().is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
+    for process in processes {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        // SAFETY: a process handle opened above, waited on and closed once.
+        unsafe {
+            // A program still ending after that has its files moved aside instead.
+            let _ = WaitForSingleObject(process, left);
+            let _ = CloseHandle(process);
+        }
     }
-    // A closed window's program may still be finishing; a file it holds is moved aside.
-    std::thread::sleep(Duration::from_millis(500));
 }

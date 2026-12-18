@@ -69,6 +69,16 @@ it. Design, verification and limitations: `09-start-menu.md`.
 
 ### Defects found and fixed during this phase
 
+* Setup (`windows-manager-setup.exe`, `docs/10-installation-and-releases.md`) was run on the
+  development computer over an existing installation started from a build folder: the programs
+  went to Program Files, the service kept its registration with the new program path (running,
+  delayed automatic start), the Start menu's sign-in entry moved from the user's Run key to the
+  machine's, the settings file was copied over, and the Apps entry and shortcut were made. The
+  first run left no Start menu running: setup waited only for the old Start menu's window to
+  close, and the new copy, started while the old process was still ending, found it running and
+  left. Setup now waits for the closed programs' processes to end; run again over a running Start
+  menu, the old one ended and the new one ran from Program Files as the signed-in user.
+  Uninstalling was not run on this computer.
 * The window took seconds to appear with isolation off: it ran the index's integrity check
   (`quick_check`, which reads the whole file) before creating the window. On a 613 MB test index
   of all of C: (1.45 million entries) that took 5.6 s cold and 3.1 s warm; every other step
