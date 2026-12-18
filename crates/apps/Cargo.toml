@@ -1,0 +1,21 @@
+[package]
+name = "wm-apps"
+description = "Windows Manager: application discovery, uninstall command vetting and inventory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wm-repo-policy.workspace = true
+wm-core.workspace = true
+wm-database.workspace = true
+wm-windows-api.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

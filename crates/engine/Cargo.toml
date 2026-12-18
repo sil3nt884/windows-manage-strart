@@ -1,0 +1,25 @@
+[package]
+name = "wm-engine"
+description = "Windows Manager: the indexing engine (scan, monitor, keep current)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wm-core.workspace = true
+wm-database.workspace = true
+wm-indexer.workspace = true
+wm-monitor.workspace = true
+wm-registry.workspace = true
+wm-windows-api.workspace = true
+wm-search.workspace = true
+rusqlite.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

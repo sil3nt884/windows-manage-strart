@@ -1,0 +1,7 @@
+# Only the native 64-bit MSVC target is supported.
+[build]
+target = "x86_64-pc-windows-msvc"
+
+# Static CRT: no Visual C++ redistributable is needed at runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

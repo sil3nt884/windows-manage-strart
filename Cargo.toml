@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Proprietary"
+publish = false
+
+[workspace.dependencies]
+windows = { version = "0.101", default-features = false }
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+thiserror = "2"
+tempfile = "3"
+crossbeam-channel = "0.5"
+wm-database = { path = "crates/database" }
+wm-windows-api = { path = "crates/windows-api" }
+wm-indexer = { path = "crates/indexer" }
+wm-core = { path = "crates/core" }
+wm-registry = { path = "crates/registry-index" }
+wm-monitor = { path = "crates/monitor" }
+wm-engine = { path = "crates/engine" }
+wm-search = { path = "crates/search" }
+wm-apps = { path = "crates/apps" }
+wm-removal = { path = "crates/removal" }
+wm-disk = { path = "crates/disk" }
+wm-repo-policy = { path = "crates/repo-policy" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

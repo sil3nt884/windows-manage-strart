@@ -1,0 +1,13 @@
+[package]
+name = "wm-repo-policy"
+description = "Repository checks: no scripting runtimes, shells or command-line delegation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

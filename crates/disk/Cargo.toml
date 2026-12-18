@@ -1,0 +1,21 @@
+[package]
+name = "wm-disk"
+description = "Windows Manager: disk analysis from the index (sizes, types, applications, duplicates, cleanup candidates, treemap)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wm-database.workspace = true
+wm-removal.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wm-indexer.workspace = true
+wm-windows-api.workspace = true
+
+[lints]
+workspace = true

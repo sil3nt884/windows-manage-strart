@@ -1,0 +1,5 @@
+target/
+# Built programs: the Build workflow makes them (see .github/workflows/build.yml).
+dist/*.exe
+# Your own settings (local folder paths); a new file is written at first start.
+dist/windows-manager.ini

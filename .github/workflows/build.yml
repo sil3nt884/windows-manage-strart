@@ -1,0 +1,50 @@
+# Builds Windows Manager when changes reach main (a merged pull request or a push), and keeps
+# the programs as a downloadable artifact of the run.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The project's rules allow only Cargo and native build tools. The Windows runner's default
+# shell is not one the rules allow, so every step below runs one cargo command under bash.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Repository rules (no prohibited shells, scripts or crates)
+        run: cargo test -p wm-repo-policy
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Release build
+        run: cargo build --release --workspace --bins
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-manager
+          if-no-files-found: error
+          path: |
+            target/x86_64-pc-windows-msvc/release/windows-manager.exe
+            target/x86_64-pc-windows-msvc/release/windows-manager-svc.exe
+            target/x86_64-pc-windows-msvc/release/windows-manager-start.exe
+            dist/TEST-RUN.md
+            dist/LIMITATIONS.md

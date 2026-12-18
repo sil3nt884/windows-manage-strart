@@ -1,0 +1,8 @@
+# Processes are created only through the audited CreateProcessW wrapper.
+# std::process::Command routes .bat/.cmd targets through the command interpreter.
+disallowed-methods = [
+  { path = "std::process::Command::new", reason = "use the audited native process wrapper" },
+]
+disallowed-types = [
+  { path = "std::process::Command", reason = "use the audited native process wrapper" },
+]

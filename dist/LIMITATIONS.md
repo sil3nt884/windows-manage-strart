@@ -1,0 +1,226 @@
+# 8. Release status, benchmarks, security review and limitations
+
+Recorded 2026-12-17 for the first test release. Same machine and conditions as
+`07-scanner-benchmarks.md` (Ryzen 9 3900X, one NVMe disk, Windows 11 Pro 10.0.26300, **unelevated**
+test runner).
+
+## 8.1 What is implemented and how it was verified
+
+| Phase | Implemented | Verified by |
+|---|---|---|
+| 1 Foundation | manifest, elevation gate, data directory, database | unit and integration tests; manifest read from the built executable |
+| 2 Indexing | resumable multithreaded scanner, volumes | integration tests, `scan_bench` |
+| 3 Monitoring | USN journal and directory-notification monitors, registry monitor, engine, Windows service, elevated-only control pipe | integration tests (directory notifications, registry, pipe security); **journal and service paths need elevation and were not run** |
+| 4 Search | query language, cancellable searcher, trigram name index | unit and integration tests, `search_bench` |
+| 5–6 Applications | Apps & Features (HKLM 64/32, HKCU, HKU), MSIX packages, Start-menu shortcuts, portable programs in the scope, uninstall command vetting, library, launching | integration tests on disposable keys; read-only pass over this computer's real inventory (the preview listed 249 applications); launching is implemented with `CreateProcessW` and the desktop shell but was only exercised by hand in development |
+| 7–8 Removal | planner with evidence and confidence, modes, quarantine, registry backup, re-validation at execution, junction safety, lock diagnosis and resolution, history, restore, official uninstallers (vendor, MSI API, MSIX); file associations, context-menu entries, COM classes, type libraries, AppIDs and scheduled tasks (see 8.1.1) | end-to-end tests in a temporary folder, a disposable registry key and a disposable Task Scheduler folder (plan → execute → restore; junction swapped in after planning is refused; a file held open is diagnosed with its process); **official uninstallers were not run** (they change the computer) |
+| 9 Disk | sizes (logical and on-disk, hard links once), largest, by kind with deletion advice (safe, probably safe, check first, keep) and where to free space, extension and application, empty folders, temporary files and caches, duplicates confirmed byte for byte, treemap | integration tests on a scanned temporary folder; unit tests for the kind and advice rules (Windows, program folders, AppData, Temp and cache folders, CACHEDIR.TAG, Downloads); treemap layout unit tests |
+| 10 Release | repository policy check, clippy clean, release build, documentation | `cargo test --workspace`, `cargo clippy --workspace --all-targets` with no warnings |
+| UI | native Win32: Search, Applications, Removal and recovery, Storage, Disk, Status and activity; first-start folder picker; `--scope` / `--computer` / `--config`; isolation switch; settings file `windows-manager.ini`; removal plan checkboxes and multi-row selection | the `preview` example opened the real window against a temporary isolated folder and captured every page: search results, application list, a leftover plan, the treemap and the duplicate list were checked on the captures |
+
+### 8.1.1 Added after the first test release
+
+* **File associations, context menus and COM.** Below the file-association roots
+  (`HKCU\Software\Classes`, `HKLM\SOFTWARE\Classes` and its 32-bit view; in folder isolation
+  `<test key>\Classes`) the planner proposes, at High confidence: ProgIDs whose commands or icon
+  name the application's files (Shared and kept when they also open another application's
+  program), the `Applications\<program>.exe` "Open with" entry, context-menu verbs and shell
+  extensions in shared registrations (`*`, `Directory`, `Drive`, `Folder`,
+  `SystemFileAssociations\…`), COM classes served by its files, their type libraries and AppIDs
+  (Shared when other classes use the AppID). Shared file types such as `.txt` are never deleted:
+  only the values naming a removed ProgID (`(Default)`, `OpenWithProgids`) go, after a backup.
+  The registry guard now refuses deleting extension keys and the shared containers (`CLSID`,
+  `TypeLib`, `AppID`, `*`, `Directory`, …) themselves. Paths are matched on name boundaries
+  (`C:\Apps\Contoso` does not match `C:\Apps\Contoso Old`).
+* **Scheduled tasks**, through the Task Scheduler COM interfaces: tasks that start one of the
+  application's programs are High; tasks whose arguments or working folder name its folder are
+  Medium; a matching task name alone is Low (display only); tasks that also start another
+  application's program are Shared. Windows' own tasks (`\Microsoft\…`) and tasks that start a
+  Windows program (or a bare program name found on the search path) are kept. In folder isolation
+  only tasks in the Task Scheduler folder `\WindowsManagerTest` can change. The task's complete
+  definition is saved before deletion and restore registers it again (never over an existing
+  task); a task that stores a password is deleted but marked as not restorable.
+* **Registry search case folding** covers every alphabet: value data, publishers and install
+  locations are compared with the same Unicode folding as names (SQLite's `lower()` folded ASCII
+  only).
+* **Verified** (unelevated): end-to-end tests in a disposable registry key and Task Scheduler folder
+  (plan → execute → restore for associations, COM registrations and tasks, with shared,
+  unrelated and look-alike entries kept); guard unit tests; a read-only planning pass over this
+  computer's whole registry and task list for an application that does not exist proposed nothing
+  and took 2.4 s (release build); a read-only plan for the installed 7-Zip found its COM class in
+  both views and its five shell-extension entries, and nothing else in the association roots.
+  **Not run**: removing machine-wide associations, COM registrations or tasks of a real
+  application (needs elevation and changes the computer).
+
+### 8.1.2 Start menu
+
+A separate program, `windows-manager-start.exe`, and a read-only search pipe in the engine for
+it. Design, verification and limitations: `09-start-menu.md`.
+
+### Not verified (needs an elevated session or a VM)
+
+* Running `windows-manager.exe` elevated end to end (the preview runs the same window code
+  unelevated, with the elevation gate bypassed only in that development example).
+* Change-journal monitoring (tests exist, `#[ignore = "requires elevation"]`).
+* Installing and running the Windows service, and the pipe round trip with an elevated client.
+* Official uninstallers, ownership changes, ending programs, deletion at restart, stopping
+  services: implemented and reachable only after confirmation, but not executed in tests.
+* Coverage was not measured in this release (`cargo llvm-cov` was not run).
+
+### Defects found and fixed during this phase
+
+* A crash (access violation) when the MSIX package query ran on a thread without COM while
+  another thread ended its COM apartment. COM is now kept loaded for the process
+  (`CoIncrementMTAUsage`) and initialised before every WinRT call.
+* The control pipe could drop its reply when the server disconnected before the client read it.
+  The server now waits (up to two seconds) for the client to close first.
+* The Status page showed the live monitoring job as "last scan … running"; it now reports the
+  last real scan.
+
+## 8.2 Search benchmark
+
+`cargo run --release -p wm-search --example search_bench -- C:\Windows 20`: `C:\Windows`
+(262 438 entries) scanned into a fresh temporary index, each query run 20 times, limit 2 000
+results, relevance order.
+
+| Query | Results | Median | p95 |
+|---|---:|---:|---:|
+| `notepad` | 70 | 1.5 ms | 3.7 ms |
+| `kernel32.dll` | 22 | 2.9 ms | 4.2 ms |
+| `"windows defender"` | 4 | 4.5 ms | 6.0 ms |
+| `zzzz-not-there` | 0 | 1.0 ms | 2.5 ms |
+| `system32 ext:exe` | 0 | 1.0 ms | 1.6 ms |
+| `*.exe` | 2 000 | 50 ms | 66 ms |
+| `ext:dll size:>1mb` | 2 000 | 62 ms | 70 ms |
+| `regex:^api-ms-win-.*\.dll$` | 484 | 122 ms | 135 ms |
+| `a` | 2 000 | 211 ms | 243 ms |
+| `modified:>2025-01-01` | 2 000 | 551 ms | 638 ms |
+
+Before the trigram name index (migration 4) the same substring queries took 81–128 ms; the
+result counts are identical with and without it. The index costs indexing speed: the same scan
+took 31.8 s instead of 19.9 s.
+
+**Against the 50 ms target:** substring and exact-name searches meet it with a wide margin on
+262 000 entries. Queries that match a very large share of the index (one letter, broad date or
+size filters, `*.exe`) and regular expressions (which must test every name) do not: they sort
+every match by relevance before returning the first 2 000. **10 million entries were not
+measured**; substring searches use the index and should stay fast, the broad queries above grow
+roughly linearly and will be slow at that size. The search runs on its own thread and a newer
+query interrupts an older one, so the interface stays responsive while typing.
+
+Idle CPU and memory (targets < 1 % and < 100 MB) and event-to-index latency at scale were not
+measured in this release. The monitor tests require each change to reach the index within their
+timeouts, and the preview's Status page reported a 4 ms index latency on the small test folder;
+neither is a measurement under load.
+
+## 8.3 Security review (summary)
+
+* **No shells or scripts.** No `std::process::Command`; the two process starts use
+  `CreateProcessW` with an explicit application name. Registered uninstall commands are parsed
+  and refused when they would start an interpreter, a script host, a DLL entry point or anything
+  that is not an existing absolute `.exe`; MSI removal uses the Windows Installer API, not
+  `msiexec.exe`. `wm-repo-policy` fails the build's tests on prohibited names, script files and
+  dependencies (the one list of refused programs lives in that reviewed crate).
+* **Elevation.** `requireAdministrator` manifest plus a token check before anything else. Programs
+  the user launches run as the signed-in user through the desktop shell unless "Run as
+  administrator" is chosen and confirmed. Per-user uninstallers run as the user; a machine
+  uninstaller in a user-writable folder is refused.
+* **IPC.** The control pipe admits only SYSTEM and Administrators (DACL), rejects remote clients,
+  checks that the connected process is elevated, accepts six fixed commands (status, pause, resume, cancel scan, rescan, stop) of at most 64 bytes,
+  and exposes no execution or deletion.
+* **Removal.** Every target is checked by the path or registry guard when planned and again just
+  before it is touched (final path, reparse points, scope, protected Windows and program locations,
+  the data directory). Files go to an administrators-only quarantine; registry data is backed up
+  before deletion; ownership changes save the previous security descriptor. Critical processes,
+  services and programs outside what may be changed are never ended; Windows Manager never closes
+  handles in other processes.
+* **Sensitive data.** Registry values whose names suggest secrets, binary values and protected
+  hives are indexed as names only; their data is not stored or searchable. Activity log entries
+  contain paths and outcomes, not file or value contents.
+
+Isolation is off by default (owner's decision, 2026-12-18): with no saved choice, no settings
+file and no command-line option the first start uses the whole computer and writes
+`isolation = off` to the settings file. `isolation = on` without a folder asks for one (or uses
+the folder saved earlier). Unit-tested in `wm-core` (`start_choice`); not yet tried as a real
+first start on a clean machine.
+
+## 8.3.1 Interface
+
+Native Win32 only (no browser engine): a navigation pane with icons on the Mica backdrop, page
+titles, command bars of owner-drawn icon buttons (primary actions in the accent colour, removals
+in red), an on/off switch, the scope badge (click to change the scope) and a theme button
+(as Windows, light, dark; saved in settings). Lists show the shell's own icons: file types by
+name, programs by their executable or packaged-app entry, registry, scheduled tasks and
+activity levels by stock icons. The controls stay real buttons, so keyboard use, focus and
+screen readers work as before.
+
+The removal plan has a checkbox per row (one click ticks or clears it) and multi-row selection
+(Shift/Ctrl+click, Ctrl+A) for Include, Exclude and the space bar; History restores and retries
+several selected items at once. The settings file and the isolation switch are described in the
+README.
+
+Several applications can be selected on the Applications page and uninstalled as a queue: one
+confirmation lists them (and those left out, such as applications with no supported
+uninstaller), the uninstallers run strictly one after another, the status line shows "Uninstalling
+2 of 5: …", "Stop after this one" lets the current one finish and starts no more, and a report
+lists each outcome. Per-user uninstallers are started as the user and not waited for (as for one
+application), so the next one in the queue can start while such an uninstaller is still open.
+**The queue was not run against real uninstallers**: that changes the computer, and adding
+disposable test registrations to this computer's list of installed programs was not done. The
+queue rules (selection order, duplicates, unsupported uninstallers, the question, the report)
+and the queue loop (order, progress, stop after the current item) have unit tests with a
+stand-in uninstaller; the window check below confirms that with isolation on, Uninstall with
+several applications selected starts nothing.
+
+The `preview` example also drives the window like a user and checks the result: a click on a
+row's checkbox ticks it; Exclude with both rows selected clears both; the space bar ticks them
+again; with isolation on, Uninstall with three applications selected only explains that
+uninstallers are off; the isolation switch turned off (answering Yes) shows "whole computer" in the title and
+writes `isolation = off` (keeping the folder line) to the settings file; turned on again it returns
+to the same folder without asking and writes `isolation = on`. Restoring several history items
+at once was not exercised by it (the preview removes nothing). The settings file parser, writer
+and scope rules have unit tests (comments kept, mistakes reported with their line, a bad folder
+changes nothing).
+
+Verified with the `preview` example (same window code, the same visual-styles manifest without
+the elevation request) in the light and dark themes on Windows 11 at 96 DPI; palette contrast
+(WCAG ratios for body text, secondary text and filled buttons over several accent colours),
+the rounded-shape rasteriser and the toolbar wrapping have unit tests. Not checked: other DPI
+settings, Windows 10, screen readers.
+
+## 8.4 Known limitations
+
+* Removal planning does not look at firewall rules, drivers, Explorer's per-user choices
+  (`FileExts\…\UserChoice`, `OpenWithList`) or other users' registry hives; on the whole
+  computer it reads the current user's and the machine's file associations.
+* Shell extensions registered below another application's ProgID (`<ProgID>\shellex\…`) are not
+  proposed; those below the shared registrations (`*`, `Directory`, `Folder`, …) are.
+* Path terms (`path:` or terms with `\`) are matched case-insensitively even with `case:yes`.
+* Folder scope still lists the whole computer's installed applications (reading is allowed);
+  removal plans for them show their files as protected unless they are inside the folder.
+* Duplicate detection reads file content and can take a long time on large folders (it can be
+  cancelled). Hard links are not reported as duplicates.
+* Disk analysis reflects the index; after removing items, press Analyse again.
+* Deletion advice on the Disk page comes from where a file lives and its extension, not from its
+  contents or whether a program still uses it. "Safe to delete" covers temporary and cache folders,
+  crash dumps and build caches. A program that keeps important data in a folder called `cache` or
+  `temp` would be advised wrongly. Everything below the system Temp folder counts as temporary, so
+  analysing a folder inside `%TEMP%` labels all of it safe. Cleanup is always reviewed and goes to
+  quarantine, where it can be restored.
+* The Storage page uses the mouse only: its rows cannot be reached with the keyboard yet. The Disk
+  page offers the same lists with full keyboard access.
+* The Storage page's "Not measured" row is the drive's used space minus what the index measured.
+  It includes protected system folders, the page file, and anything not indexed yet.
+* Changing the scope while the service runs takes effect for indexing when the service restarts.
+* `windows-manager.ini` is read from the program's folder. If that folder can be written by
+  ordinary users (Downloads, Desktop), another program running as you could change the isolation
+  choice for the next start. It cannot remove anything by itself (every removal is still reviewed
+  and confirmed in the window), but for a lasting install keep the programs in a folder only
+  administrators can write, such as `C:\Program Files\Windows Manager`.
+* There is no MSI installer in this release: the program is a folder with two executables; the
+  service is registered with `windows-manager-svc.exe --install`.
+* The interface draws its own buttons, switches and navigation pane. It follows the Windows light
+  or dark setting (or a fixed choice from the theme button) but not **high-contrast themes**: in
+  high contrast the standard lists and edit boxes follow the system colours, the custom-drawn
+  parts keep the normal palette. Mica (title bar and navigation pane) needs Windows 11 22H2 or
+  later; elsewhere the pane is a solid colour.
