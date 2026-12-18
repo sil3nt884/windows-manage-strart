@@ -67,14 +67,15 @@ fn the_menu_draws_into_an_image_in_both_themes() {
 #[test]
 fn a_window_is_shown_only_once_it_is_drawn() {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, RegisterClassExW, SW_SHOWNA, ShowWindow, WNDCLASSEXW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowRect, IsWindowVisible, RegisterClassExW, SW_SHOWNA, ShowWindow, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
     };
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::core::w;
     unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         // SAFETY: the default handling of this test window's messages.
-        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        let default = |m, w, l| unsafe { DefWindowProcW(hwnd, m, w, l) };
+        system::frameless(msg, w, default).unwrap_or_else(|| default(msg, w, l))
     }
     // SAFETY: a test window of this test's own class, off screen and never activated; destroyed below.
     let hwnd = unsafe {
@@ -87,7 +88,7 @@ fn a_window_is_shown_only_once_it_is_drawn() {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.lpszClassName, w!(""), WS_POPUP, -32000, -32000, 10, 10, None, None, Some(instance.into()), None)
+        CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.lpszClassName, w!(""), WS_POPUP | WS_THICKFRAME, -32000, -32000, 60, 60, None, None, Some(instance.into()), None)
             .unwrap()
     };
     // Really drawn with Direct2D, as the menu draws: hidden (the menu makes its device then) and cloaked.
@@ -120,6 +121,13 @@ fn a_window_is_shown_only_once_it_is_drawn() {
     );
     assert_eq!(while_drawing, Some((true, true, Ok(()))), "drawn while shown but kept out of sight");
     assert!(visible() && !system::cloaked(hwnd), "in sight once drawn");
+    let (mut window, mut client) = (RECT::default(), RECT::default());
+    // SAFETY: as above; the rectangles are out-parameters.
+    unsafe {
+        GetWindowRect(hwnd, &mut window).unwrap();
+        GetClientRect(hwnd, &mut client).unwrap();
+    }
+    assert_eq!((client.right, client.bottom), (window.right - window.left, window.bottom - window.top), "no frame, from creation on");
     // SAFETY: as above.
     unsafe { DestroyWindow(hwnd).unwrap() };
 }

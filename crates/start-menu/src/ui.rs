@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -1113,8 +1113,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     if let Some(r) = system::shell_menu_message(msg, w, l) {
         return r;
     }
+    // SAFETY: Windows' own handling of this window's message.
+    if let Some(r) = system::frameless(msg, w, |m, w, l| unsafe { DefWindowProcW(hwnd, m, w, l) }) {
+        return r;
+    }
     match msg {
-        WM_NCCALCSIZE if w.0 != 0 => return LRESULT(0),
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {

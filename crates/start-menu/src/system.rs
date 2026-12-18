@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{HWND, SIZE};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC,
 };
@@ -529,8 +529,7 @@ pub fn shell_menu(owner: HWND, target: &str, at: windows::Win32::Foundation::POI
 
 /// Passes the messages that fill Windows' context menu's submenus (Send to, Open with…) on to
 /// it while it is open. `None` when it is not open or does not handle the message.
-pub fn shell_menu_message(msg: u32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> Option<windows::Win32::Foundation::LRESULT> {
-    use windows::Win32::Foundation::LRESULT;
+pub fn shell_menu_message(msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     use windows::Win32::UI::Shell::{IContextMenu2, IContextMenu3};
     use windows::Win32::UI::WindowsAndMessaging::{WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR};
     use windows::core::Interface;
@@ -549,6 +548,24 @@ pub fn shell_menu_message(msg: u32, w: windows::Win32::Foundation::WPARAM, l: wi
         }
     }
     None
+}
+
+/// The frame messages of a frameless window (its client area is the whole window; DWM draws
+/// its border, shadow and backdrop); `None` for other messages. `default` is Windows' own
+/// handling (`DefWindowProcW` for the window).
+///
+/// * The size question is answered "no frame" in both of its forms, also the one asked at
+///   creation, so the window never has a frame its drawing does not cover.
+/// * Activation keeps Windows' handling but without repainting the frame: for a window with a
+///   sizing frame (needed for the shadow and backdrop) Windows would paint a white band over
+///   its edge, left there until the window next drew itself.
+pub fn frameless(msg: u32, w: WPARAM, mut default: impl FnMut(u32, WPARAM, LPARAM) -> LRESULT) -> Option<LRESULT> {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCACTIVATE, WM_NCCALCSIZE};
+    match msg {
+        WM_NCCALCSIZE => Some(LRESULT(0)),
+        WM_NCACTIVATE => Some(default(msg, w, LPARAM(-1))),
+        _ => None,
+    }
 }
 
 /// Whether DWM keeps the window out of sight (cloaked): it is still composed, but not seen.
@@ -615,6 +632,25 @@ mod tests {
         std::fs::write(dir.path().join(SERVICE_EXE), b"MZ").unwrap();
         assert_eq!(service_beside(&exe), Some(dir.path().join(SERVICE_EXE)));
         assert!(manager_shortcut().unwrap().ends_with(r"Start Menu\Programs\Windows Manager.lnk"));
+    }
+
+    #[test]
+    fn a_frameless_window_has_no_frame_and_activation_does_not_paint_one() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_NCACTIVATE, WM_NCCALCSIZE, WM_PAINT};
+        let forwarded = std::cell::Cell::new(None);
+        let forward = |m: u32, w: WPARAM, l: LPARAM| {
+            forwarded.set(Some((m, w.0, l.0)));
+            LRESULT(1)
+        };
+        // Both forms of the size question, at creation (FALSE) and later (TRUE): all client.
+        assert_eq!(frameless(WM_NCCALCSIZE, WPARAM(0), forward), Some(LRESULT(0)));
+        assert_eq!(frameless(WM_NCCALCSIZE, WPARAM(1), forward), Some(LRESULT(0)));
+        assert_eq!(forwarded.get(), None);
+        // Activation keeps Windows' handling but without its frame painting (lParam -1), which
+        // would draw a white band over the menu's edge until the menu next drew itself.
+        assert_eq!(frameless(WM_NCACTIVATE, WPARAM(1), forward), Some(LRESULT(1)));
+        assert_eq!(forwarded.get(), Some((WM_NCACTIVATE, 1, -1)));
+        assert_eq!(frameless(WM_PAINT, WPARAM(0), forward), None);
     }
 
     #[test]

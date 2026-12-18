@@ -78,6 +78,13 @@ it. Design, verification and limitations: `09-start-menu.md`.
   drawn again at once on a new device. Before the program list has been read once after sign-in
   (about 0.5 s warm, longer while Windows is still starting), the menu still opens with its pins
   and places but without the frequently used list, the user's name and picture, and some icons.
+* Drawing the menu before it is seen then showed a white band, 6 pixels wide, inside its edge
+  for about half a second on every open: activating a window that has a sizing frame (kept for
+  the shadow and backdrop) makes Windows paint that frame, which used to be drawn over by the
+  menu's later first paint. The menu now takes activation without the frame repaint, and has no
+  frame from creation on (the size question at creation was left to Windows). Sampled on screen
+  on the development computer: the white band was present from about 0.2 s to 0.6 s after the open
+  before, and absent after; the menu now shows complete about 30 ms after it is asked to open.
 * Setup (`windows-manager-setup.exe`, `docs/10-installation-and-releases.md`) was run on the
   development computer over an existing installation started from a build folder: the programs
   went to Program Files, the service kept its registration with the new program path (running,
