@@ -382,18 +382,19 @@ fn run_registry(db_path: &Path, roots: &[RegistryRoot], stop: &Event, status: &S
     let mut db = wm_database::Database::open(db_path).map_err(|e| e.to_string())?;
     let mut watches = Vec::new();
     for root in roots {
-        let started = Instant::now();
-        wm_registry::sync(&mut db, root).map_err(|e| format!("{}: {e}", root.path))?;
-        update(status, |s| {
-            s.batches_applied += 1;
-            s.last_latency_ms = Some(started.elapsed().as_millis() as u64);
-        });
+        // Watch before the first read, so a change made while it runs is not missed.
         let (api_root, subkey) = registry_api_root(root);
         let key = wm_windows_api::registry::open_for_notify(api_root, &subkey, root.view).map_err(|e| e.to_string())?;
         let event = Event::new().map_err(|e| e.to_string())?;
         if let Some(k) = &key {
             k.notify(&event).map_err(|e| e.to_string())?;
         }
+        let started = Instant::now();
+        wm_registry::sync(&mut db, root).map_err(|e| format!("{}: {e}", root.path))?;
+        update(status, |s| {
+            s.batches_applied += 1;
+            s.last_latency_ms = Some(started.elapsed().as_millis() as u64);
+        });
         watches.push((root.clone(), key, event, Instant::now()));
     }
     loop {

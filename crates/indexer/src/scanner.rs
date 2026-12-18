@@ -345,7 +345,22 @@ impl Coordinator {
         }
         let results = std::mem::take(&mut self.buffer);
         let contexts: Vec<JobContext> = self.active.iter().map(|j| j.context.clone()).collect();
-        let totals = self.writer.apply(&contexts, &results)?;
+        // Many results can arrive at once; committing between them keeps each batch near the
+        // flush interval, so other writers get the lock in between. Every directory is applied
+        // whole, so a commit between two of them is consistent.
+        let mut totals = crate::writer::BatchTotals::default();
+        for chunk in results.chunks(8) {
+            let t = self.writer.apply(&contexts, chunk)?;
+            totals.directories += t.directories;
+            totals.entries += t.entries;
+            totals.bytes += t.bytes;
+            totals.issues += t.issues;
+            if let Some((age, entries)) = self.writer.uncommitted()
+                && (age >= self.options.flush_interval || entries >= self.options.batch_entries as u64)
+            {
+                self.writer.commit()?;
+            }
+        }
         for result in &results {
             if let Some(job) = self.active.iter_mut().find(|j| j.context.job_id == result.item.job_id) {
                 job.in_flight.remove(&result.item.entry_id);

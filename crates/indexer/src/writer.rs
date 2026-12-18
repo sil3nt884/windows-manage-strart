@@ -187,13 +187,14 @@ impl IndexWriter {
         self.transaction.map(|t| (t.started.elapsed(), t.entries))
     }
 
-    /// Commits the open batch, if any.
+    /// Commits the open batch, if any, then lets a writer that waits for the lock go first.
     pub fn commit(&mut self) -> Result<(), IndexerError> {
         if self.transaction.take().is_some() {
             if let Err(e) = self.db.connection().execute_batch("COMMIT") {
                 let _ = self.db.connection().execute_batch("ROLLBACK");
                 return Err(e.into());
             }
+            wm_database::give_way();
         }
         Ok(())
     }

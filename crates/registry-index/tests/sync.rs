@@ -1,6 +1,6 @@
 //! Registry indexing against a disposable key under HKCU\Software\WindowsManagerTests.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wm_core::RegistryPath;
 use wm_database::Database;
@@ -86,4 +86,59 @@ fn a_deleted_root_is_removed_from_the_index() {
     assert!(stats.root_missing);
     assert_eq!(q(&f.db, "SELECT count(*) FROM registry_values"), 0);
     assert_eq!(q(&f.db, "SELECT count(*) FROM registry_keys WHERE name LIKE 'idx-%'"), 0);
+}
+
+fn data_version(db: &Database) -> i64 {
+    db.connection().pragma_query_value(None, "data_version", |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn an_unchanged_resync_writes_nothing_and_needs_no_write_lock() {
+    let mut f = fixture();
+    sync(&mut f.db, &f.root).unwrap();
+    // Another connection holds the write lock for the whole resync.
+    let holder = Database::open(&f._dir.path().join("i.db")).unwrap();
+    holder.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+    let before = data_version(&holder);
+    let t = Instant::now();
+    let stats = sync(&mut f.db, &f.root).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1), "the resync waited {:?} for the lock", t.elapsed());
+    assert_eq!(stats.keys, 3, "{stats:?}");
+    assert_eq!(stats.keys_reread, 0, "{stats:?}");
+    holder.connection().execute_batch("COMMIT").unwrap();
+    assert_eq!(data_version(&holder), before, "an unchanged registry was written again");
+}
+
+#[test]
+fn a_long_mirror_lets_another_writer_in() {
+    let mut f = fixture();
+    for i in 0..6000 {
+        let k = registry::create(Root::CurrentUser, &format!(r"{}\Many\K{i:04}", f.subkey), View::Native).unwrap();
+        k.set_value(&Value::string("DisplayName", &format!("Item {i}"))).unwrap();
+        k.set_value(&Value::dword("Size", i)).unwrap();
+    }
+    let path = f._dir.path().join("i.db");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let other = std::thread::spawn(move || {
+        let db = Database::open(&path).unwrap();
+        db.connection().execute_batch("CREATE TABLE IF NOT EXISTS probe (n INTEGER)").unwrap();
+        let mut worst = Duration::ZERO;
+        while !d.load(std::sync::atomic::Ordering::Relaxed) {
+            let t = Instant::now();
+            db.connection().execute("INSERT INTO probe (n) VALUES (1)", []).unwrap();
+            worst = worst.max(t.elapsed());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worst
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    let stats = sync(&mut f.db, &f.root).unwrap();
+    let took = t.elapsed();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let worst = other.join().unwrap();
+    assert!(stats.keys > 6000, "{stats:?}");
+    assert!(took > Duration::from_millis(500), "the mirror took only {took:?}: too short to show anything");
+    assert!(worst < Duration::from_millis(300), "another write waited {worst:?} during a {took:?} mirror");
 }

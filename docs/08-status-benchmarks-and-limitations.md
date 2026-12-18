@@ -69,6 +69,17 @@ it. Design, verification and limitations: `09-start-menu.md`.
 
 ### Defects found and fixed during this phase
 
+* The index's write lock was held for long stretches with isolation off: the registry mirror
+  read whole subtrees inside one write transaction (`HKLM\SOFTWARE`: about 45 s, and over 30 s
+  even when nothing had changed, repeated on every change), and scans took the lock straight back
+  after each commit. Writes from the window waited 5 s and failed ("database is locked"). The
+  mirror now writes only changes in short batches, and long runs give way to waiting writers.
+  Measured on a test index while another connection wrote every 20 ms: during the first mirror of
+  `HKLM\SOFTWARE` the worst wait fell from 5.5 s (8 writes failed) to 0.5 s; during a mirror with
+  nothing changed from 5.5 s (5 failed) to 0.1 s, and that mirror took 23–25 s instead of 32 s;
+  during a 60,000-file scan from 3.3 s to 0.2 s.
+* The registry monitor started watching a key only after its first mirror, so a change made
+  during that mirror was missed until the next one. It now watches first.
 * A crash (access violation) when the MSIX package query ran on a thread without COM while
   another thread ended its COM apartment. COM is now kept loaded for the process
   (`CoIncrementMTAUsage`) and initialised before every WinRT call.
@@ -190,6 +201,13 @@ settings, Windows 10, screen readers.
 
 ## 8.4 Known limitations
 
+* A folder with tens of thousands of entries (`C:\Windows\WinSxS`, `WinSxS\Manifests`) is saved
+  in one transaction, so that a stopped scan resumes cleanly; while it is saved (up to about 5 s
+  for 25,000 entries) other writes wait, and one may still fail with "database is locked". A
+  folder that appears with many files (a copy or unpacked archive) is likewise read from disk
+  inside one transaction by the monitor (about 2.5 s for 40,000 files).
+* While another writer waits, the first mirror of the registry is slower (79 s instead of 49 s for
+  `HKLM\SOFTWARE` with a write every 20 ms, an extreme case); it is unchanged when nothing waits.
 * Removal planning does not look at firewall rules, drivers, Explorer's per-user choices
   (`FileExts\…\UserChoice`, `OpenWithList`) or other users' registry hives; on the whole
   computer it reads the current user's and the machine's file associations.

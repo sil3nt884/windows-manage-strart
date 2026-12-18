@@ -9,9 +9,12 @@
 //! transaction together with the version bump.
 
 use std::path::Path;
-use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+
+mod turns;
+
+pub use turns::give_way;
 
 /// `PRAGMA application_id` value identifying an index file: ASCII "WMGR".
 pub const APPLICATION_ID: i32 = 0x574D_4752;
@@ -67,7 +70,6 @@ pub const MIGRATIONS: &[Migration] = &[
 /// Schema version produced by [`MIGRATIONS`].
 pub const LATEST_SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_CACHE_KIB: i64 = 64 * 1024;
 const READER_CACHE_KIB: i64 = 16 * 1024;
 
@@ -128,7 +130,7 @@ impl Database {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_EXRESCODE,
         )?;
-        apply_common_policy(&conn, WRITER_CACHE_KIB)?;
+        apply_common_policy(&mut conn, WRITER_CACHE_KIB)?;
         check_identity(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -139,11 +141,11 @@ impl Database {
     /// Opens an existing, fully migrated index read-only. Used by search and browsing, which run
     /// beside the single writer thanks to WAL.
     pub fn open_read_only(path: &Path) -> Result<Self, DatabaseError> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_EXRESCODE,
         )?;
-        apply_common_policy(&conn, READER_CACHE_KIB)?;
+        apply_common_policy(&mut conn, READER_CACHE_KIB)?;
         check_identity(&conn)?;
         let found = user_version(&conn)?;
         if found > LATEST_SCHEMA_VERSION {
@@ -194,8 +196,8 @@ impl Database {
     }
 }
 
-fn apply_common_policy(conn: &Connection, cache_kib: i64) -> Result<(), DatabaseError> {
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+fn apply_common_policy(conn: &mut Connection, cache_kib: i64) -> Result<(), DatabaseError> {
+    conn.busy_handler(Some(turns::busy))?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     // Negative cache_size is in KiB.

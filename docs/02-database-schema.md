@@ -13,10 +13,18 @@ The SQL in `migrations/` is the source of truth; this document explains the choi
   `IMMEDIATE` transaction together with the `user_version` bump, so a crash leaves either the old
   or the new version. A file whose version is newer than the binary knows is refused (no
   downgrade, no partial use).
-* Per connection: `foreign_keys = ON`, `busy_timeout = 5000`, `journal_mode = WAL`,
+* Per connection: `foreign_keys = ON`, a busy handler that waits up to 5 s for the write lock
+  (see *Write turns* below), `journal_mode = WAL`,
   `synchronous = NORMAL` (WAL makes this crash-safe; at most the last commits are lost on power
   failure, which the journal checkpoints recover), `temp_store = MEMORY`,
   `cache_size` bounded (default 64 MiB writer, 16 MiB per reader).
+* Write turns: SQLite lets one connection write at a time, and a writer that finds the lock
+  taken sleeps and tries again. Long runs of write batches (scans, the registry mirror) commit
+  every 50–100 ms but used to take the lock straight back, so a waiting writer (the window's
+  settings, log, removal plans) almost never got it and failed after 5 s. Now a waiting writer
+  sets the named event `Global\WindowsManager.IndexWriteWaiting` (SYSTEM and administrators only;
+  `Local\…` for a process without SeCreateGlobalPrivilege), and a long run that sees it after a
+  commit pauses 30 ms so the waiter goes first (`wm_database::give_way`).
 * Startup runs `PRAGMA quick_check`; a failure stops indexing, preserves the file, and offers
   rebuild. `PRAGMA integrity_check` runs in maintenance windows.
 

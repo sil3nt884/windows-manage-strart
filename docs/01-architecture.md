@@ -122,7 +122,10 @@ modules are merged where the boundary would only add ceremony; the current plan:
 * Monitor: one thread per volume reading the USN journal with `FSCTL_READ_USN_JOURNAL`
   (blocking wait mode), plus one thread for registry watches; both feed a coalescing stage.
 * Writer: single thread, owns the only read-write connection, commits one transaction per batch
-  and records journal checkpoints in the same transaction as the changes they cover.
+  and records journal checkpoints in the same transaction as the changes they cover. After each
+  commit it gives way to a writer that is waiting for the lock (docs/02, *Write turns*).
+* Registry mirror: reads the registry outside any write transaction and writes only keys that
+  changed, in batches of at most 50 ms; a mirror where nothing changed takes no write lock.
 * UI: one message-loop thread; queries run on a worker thread with a cancellation token
   (`sqlite3_interrupt` via `rusqlite::InterruptHandle`); results are posted back with
   `PostMessageW`.

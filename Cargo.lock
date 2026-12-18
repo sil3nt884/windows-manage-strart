@@ -467,6 +467,7 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "thiserror",
+ "wm-windows-api",
 ]
 
 [[package]]
