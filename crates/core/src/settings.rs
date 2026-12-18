@@ -61,6 +61,17 @@ pub fn save_scope(db: &mut Database, scope: &Scope) -> Result<(), DatabaseError>
     })
 }
 
+/// Saves `scope` and logs `note` unless it is already the saved scope. Returns whether it
+/// was saved.
+pub fn save_scope_if_changed(db: &mut Database, scope: &Scope, note: &str) -> Result<bool, String> {
+    if load_scope(db).ok().flatten().as_ref() == Some(scope) {
+        return Ok(false);
+    }
+    save_scope(db, scope).map_err(|e| e.to_string())?;
+    let _ = log(db, "scope", Level::Info, note);
+    Ok(true)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -121,6 +132,19 @@ mod tests {
         save_scope(&mut db, &Scope::Computer).unwrap();
         assert_eq!(load_scope(&db).unwrap(), Some(Scope::Computer));
         assert_eq!(get(&db, SCOPE_FOLDER).unwrap(), None);
+    }
+
+    #[test]
+    fn a_scope_is_saved_and_logged_only_when_it_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&tmp.path().join("i.db")).unwrap();
+        let folder = Scope::folder(r"D:\Test Folder");
+        assert!(save_scope_if_changed(&mut db, &folder, "Isolated.").unwrap());
+        assert_eq!(load_scope(&db).unwrap(), Some(folder.clone()));
+        assert!(!save_scope_if_changed(&mut db, &folder, "Isolated again.").unwrap());
+        assert!(save_scope_if_changed(&mut db, &Scope::Computer, "Whole computer.").unwrap());
+        let logged: Vec<String> = recent_activity(&db, 10).unwrap().into_iter().map(|e| e.message).collect();
+        assert_eq!(logged, ["Whole computer.", "Isolated."]);
     }
 
     #[test]

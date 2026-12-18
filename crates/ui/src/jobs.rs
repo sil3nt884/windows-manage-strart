@@ -4,11 +4,16 @@
 //! the order they were queued, so writes never wait on each other inside the window and never
 //! hold the window up while SQLite waits for another writer (the indexing engine). A job hands
 //! its result back to the window by posting it (`app::post`); the window never waits for a job.
+//!
+//! The index's integrity check runs here too, on its own thread, so the window appears at once
+//! however large the index is. The queues that change the index wait behind a [`Gate`] until it
+//! passes; if it fails they refuse every job, so the window never writes to a damaged index.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use wm_database::Database;
 
@@ -24,6 +29,49 @@ pub(crate) enum Access {
     ReadOnly,
 }
 
+/// The outcome of the integrity check, which the queues that change the index wait for.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    outcome: Mutex<Option<Result<(), String>>>,
+    settled: Condvar,
+}
+
+impl Gate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Records the outcome and wakes the waiting queues. The first outcome stands.
+    pub(crate) fn settle(&self, outcome: Result<(), String>) {
+        let mut o = self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if o.is_none() {
+            *o = Some(outcome);
+            self.settled.notify_all();
+        }
+    }
+
+    /// Waits for the outcome.
+    fn wait(&self) -> Result<(), String> {
+        let mut o = self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(outcome) = o.as_ref() {
+                return outcome.clone();
+            }
+            o = self.settled.wait(o).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Settles the gate as failed if the check ends without an outcome (a panic), so the queues
+/// never wait forever.
+struct Unsettled(Arc<Gate>);
+
+impl Drop for Unsettled {
+    fn drop(&mut self) {
+        self.0.settle(Err("The index's integrity check stopped before it finished.".into()));
+    }
+}
+
 pub(crate) struct Queue {
     tx: Option<mpsc::Sender<Job>>,
     /// Jobs queued or running.
@@ -36,8 +84,9 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    /// Starts the queue's thread. The connection is opened by the first job that runs.
-    pub(crate) fn start(name: &str, index: PathBuf, access: Access) -> Self {
+    /// Starts the queue's thread. The connection is opened by the first job that runs; with a
+    /// `gate`, not before the gate has opened, and a gate that failed refuses every job.
+    pub(crate) fn start(name: &str, index: PathBuf, access: Access, gate: Option<Arc<Gate>>) -> Self {
         let (tx, rx) = mpsc::channel::<Job>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let cancel_below = Arc::new(AtomicU64::new(0));
@@ -49,6 +98,8 @@ impl Queue {
                 for (number, job) in rx {
                     if number < c.load(Ordering::Acquire) {
                         drop(job);
+                    } else if let Some(Err(why)) = gate.as_deref().map(Gate::wait) {
+                        job(Err(&why));
                     } else {
                         let mut failure = String::new();
                         if db.is_none() {
@@ -123,11 +174,30 @@ pub(crate) struct Jobs {
 }
 
 impl Jobs {
-    pub(crate) fn start(index: &std::path::Path) -> Self {
+    /// Starts the queues and checks the index (`PRAGMA quick_check`) in the background;
+    /// `checked` gets the outcome and how long the check took. Reads start at once; the queues
+    /// that change the index wait for the check to pass.
+    pub(crate) fn start(index: &std::path::Path, checked: impl FnOnce(Result<Duration, String>) + Send + 'static) -> Self {
+        let gate = Gate::new();
+        let (g, path) = (Arc::clone(&gate), index.to_path_buf());
+        let spawned = std::thread::Builder::new().name("wm-check".into()).spawn(move || {
+            let unsettled = Unsettled(Arc::clone(&g));
+            let began = Instant::now();
+            let outcome = Database::open_read_only(&path)
+                .and_then(|db| db.quick_check())
+                .map(|()| began.elapsed())
+                .map_err(|e| format!("The index database {} could not be opened: {e}", path.display()));
+            g.settle(outcome.as_ref().map(|_| ()).map_err(String::clone));
+            drop(unsettled);
+            checked(outcome);
+        });
+        if let Err(e) = spawned {
+            gate.settle(Err(format!("The index's integrity check could not start: {e}")));
+        }
         Self {
-            writes: Queue::start("writes", index.to_path_buf(), Access::ReadWrite),
-            reads: Queue::start("reads", index.to_path_buf(), Access::ReadOnly),
-            work: Queue::start("work", index.to_path_buf(), Access::ReadWrite),
+            writes: Queue::start("writes", index.to_path_buf(), Access::ReadWrite, Some(Arc::clone(&gate))),
+            reads: Queue::start("reads", index.to_path_buf(), Access::ReadOnly, None),
+            work: Queue::start("work", index.to_path_buf(), Access::ReadWrite, Some(gate)),
         }
     }
 
@@ -145,8 +215,6 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use std::time::Duration;
 
     fn index(dir: &std::path::Path) -> PathBuf {
         let path = dir.join("index.db");
@@ -158,7 +226,7 @@ mod tests {
     #[test]
     fn jobs_run_in_order_on_one_thread_that_is_not_the_callers() {
         let dir = tempfile::tempdir().unwrap();
-        let q = Queue::start("test", index(dir.path()), Access::ReadWrite);
+        let q = Queue::start("test", index(dir.path()), Access::ReadWrite, None);
         let seen = Arc::new(Mutex::new(Vec::new()));
         for n in 0..50 {
             let s = Arc::clone(&seen);
@@ -180,7 +248,7 @@ mod tests {
     #[test]
     fn push_returns_at_once_while_a_job_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let q = Queue::start("test", index(dir.path()), Access::ReadWrite);
+        let q = Queue::start("test", index(dir.path()), Access::ReadWrite, None);
         let (release, wait) = mpsc::channel::<()>();
         q.push(move |_| {
             let _ = wait.recv();
@@ -196,7 +264,7 @@ mod tests {
     #[test]
     fn waiting_counts_queued_and_running_jobs_until_they_finish() {
         let dir = tempfile::tempdir().unwrap();
-        let q = Queue::start("test", index(dir.path()), Access::ReadWrite);
+        let q = Queue::start("test", index(dir.path()), Access::ReadWrite, None);
         let (release, wait) = mpsc::channel::<()>();
         let (ran, done) = mpsc::channel::<()>();
         q.push(move |_| {
@@ -216,7 +284,7 @@ mod tests {
     #[test]
     fn cancelling_drops_waiting_jobs_but_not_the_running_one_or_later_ones() {
         let dir = tempfile::tempdir().unwrap();
-        let q = Queue::start("test", index(dir.path()), Access::ReadWrite);
+        let q = Queue::start("test", index(dir.path()), Access::ReadWrite, None);
         let ran = Arc::new(Mutex::new(Vec::new()));
         let (release, wait) = mpsc::channel::<()>();
         let (started, has_started) = mpsc::channel::<()>();
@@ -241,7 +309,7 @@ mod tests {
     fn a_connection_that_cannot_be_opened_is_reported_and_tried_again() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("not yet").join("index.db");
-        let q = Queue::start("test", missing.clone(), Access::ReadWrite);
+        let q = Queue::start("test", missing.clone(), Access::ReadWrite, None);
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
         let t = tx.clone();
         q.push(move |db| t.send(db.map(|_| ()).map_err(str::to_owned)).unwrap());
@@ -258,7 +326,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = index(dir.path());
         Database::open(&path).unwrap().connection().execute("INSERT INTO t (n) VALUES (7)", []).unwrap();
-        let q = Queue::start("test", path, Access::ReadOnly);
+        let q = Queue::start("test", path, Access::ReadOnly, None);
         let out = Arc::new(Mutex::new(None));
         let o = Arc::clone(&out);
         q.push(move |db| {
@@ -276,7 +344,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = index(dir.path());
         {
-            let q = Queue::start("test", path.clone(), Access::ReadWrite);
+            let q = Queue::start("test", path.clone(), Access::ReadWrite, None);
             for n in 0..10 {
                 q.push(move |db| {
                     db.unwrap().connection().execute("INSERT INTO t (n) VALUES (?1)", [n]).unwrap();
@@ -285,5 +353,97 @@ mod tests {
         }
         let count: i64 = Database::open(&path).unwrap().connection().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 10);
+    }
+
+    fn count(path: &std::path::Path) -> i64 {
+        Database::open_read_only(path).unwrap().connection().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_gated_queue_waits_for_the_gate_and_an_ungated_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = index(dir.path());
+        let gate = Gate::new();
+        let gated = Queue::start("gated", path.clone(), Access::ReadWrite, Some(Arc::clone(&gate)));
+        let free = Queue::start("free", path, Access::ReadOnly, None);
+        let (tx, rx) = mpsc::channel();
+        let t = tx.clone();
+        gated.push(move |db| t.send(("gated", db.is_ok())).unwrap());
+        free.push(move |db| tx.send(("free", db.is_ok())).unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ("free", true));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the gated job waits for the gate");
+        gate.settle(Ok(()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ("gated", true));
+    }
+
+    #[test]
+    fn a_closed_gate_refuses_every_job_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = index(dir.path());
+        let gate = Gate::new();
+        gate.settle(Err("the index failed its check".into()));
+        gate.settle(Ok(()));
+        let q = Queue::start("gated", path.clone(), Access::ReadWrite, Some(gate));
+        let (tx, rx) = mpsc::channel();
+        for n in 0..3 {
+            let t = tx.clone();
+            q.push(move |db| {
+                let refused = match db {
+                    Ok(d) => d.connection().execute("INSERT INTO t (n) VALUES (?1)", [n]).map(|_| String::new()).unwrap_or_default(),
+                    Err(why) => why.to_owned(),
+                };
+                t.send(refused).unwrap();
+            });
+        }
+        q.finish();
+        let reasons: Vec<String> = rx.try_iter().collect();
+        assert_eq!(reasons, vec!["the index failed its check".to_owned(); 3], "the first outcome stands");
+        assert_eq!(count(&path), 0);
+    }
+
+    #[test]
+    fn the_jobs_check_the_index_in_the_background_then_let_changes_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = index(dir.path());
+        let (tx, rx) = mpsc::channel();
+        let jobs = Jobs::start(&path, move |outcome| tx.send(outcome).unwrap());
+        jobs.writes.push(|db| {
+            db.unwrap().connection().execute("INSERT INTO t (n) VALUES (1)", []).unwrap();
+        });
+        jobs.work.push(|db| {
+            db.unwrap().connection().execute("INSERT INTO t (n) VALUES (2)", []).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().is_ok());
+        jobs.finish();
+        assert_eq!(count(&path), 2);
+    }
+
+    #[test]
+    fn a_damaged_index_is_reported_and_no_change_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = index(dir.path());
+        // Overwrite the middle of the file (past the 100-byte header) with garbage.
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 8192);
+        bytes[4096..8192].fill(0xA5);
+        std::fs::write(&path, &bytes).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let (tx, rx) = mpsc::channel();
+        let jobs = Jobs::start(&path, move |outcome| tx.send(outcome).unwrap());
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        for queue in [&jobs.writes, &jobs.work] {
+            let r = Arc::clone(&refused);
+            queue.push(move |db| {
+                if let Err(why) = db {
+                    r.lock().unwrap().push(why.to_owned());
+                }
+            });
+        }
+        let outcome = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let why = outcome.unwrap_err();
+        assert!(why.contains(&path.display().to_string()), "{why}");
+        jobs.finish();
+        assert_eq!(*refused.lock().unwrap(), vec![why.clone(), why]);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the damaged file is left as it was");
     }
 }

@@ -174,22 +174,29 @@ pub fn write(path: &Path, changes: &[(&str, &str)]) -> Result<(), String> {
     })
 }
 
-/// Applies what the file asks for the scope to the index's saved choice. Returns the scope now
-/// in force, or `None` when the file leaves the choice to the saved setting or to the user.
-/// A folder is checked exactly as one chosen in the window.
-pub fn apply(db: &mut wm_database::Database, request: &ScopeRequest, data_directory: Option<&Path>) -> Result<Option<Scope>, String> {
-    let scope = match request {
-        ScopeRequest::Unspecified | ScopeRequest::NeedFolder => return Ok(None),
-        ScopeRequest::Computer => Scope::Computer,
+/// The scope the file asks for, checked exactly as one chosen in the window; `None` when the
+/// file leaves the choice to the saved setting or to the user. Touches nothing.
+pub fn requested_scope(request: &ScopeRequest, data_directory: Option<&Path>) -> Result<Option<Scope>, String> {
+    Ok(match request {
+        ScopeRequest::Unspecified | ScopeRequest::NeedFolder => None,
+        ScopeRequest::Computer => Some(Scope::Computer),
         ScopeRequest::Folder(f) => {
             let checked = crate::guard::validate_scope_folder(f, data_directory).map_err(|e| format!("The folder in {FILE_NAME}, {}, cannot be used: {e}", f.display()))?;
-            Scope::folder(checked)
+            Some(Scope::folder(checked))
         }
-    };
-    if crate::settings::load_scope(db).ok().flatten().as_ref() != Some(&scope) {
-        crate::settings::save_scope(db, &scope).map_err(|e| e.to_string())?;
-        let _ = crate::settings::log(db, "scope", crate::settings::Level::Info, &format!("Scope set from {FILE_NAME}. {}", scope.describe()));
-    }
+    })
+}
+
+/// The note logged when the file changes the saved scope.
+pub fn scope_note(scope: &Scope) -> String {
+    format!("Scope set from {FILE_NAME}. {}", scope.describe())
+}
+
+/// Applies what the file asks for the scope to the index's saved choice. Returns the scope now
+/// in force, or `None` when the file leaves the choice to the saved setting or to the user.
+pub fn apply(db: &mut wm_database::Database, request: &ScopeRequest, data_directory: Option<&Path>) -> Result<Option<Scope>, String> {
+    let Some(scope) = requested_scope(request, data_directory)? else { return Ok(None) };
+    crate::settings::save_scope_if_changed(db, &scope, &scope_note(&scope))?;
     Ok(Some(scope))
 }
 
@@ -275,6 +282,19 @@ mod tests {
         let missing = apply(&mut db, &ScopeRequest::Folder(tmp.path().join("missing")), None).unwrap_err();
         assert!(missing.contains("cannot be used"), "{missing}");
         assert_eq!(crate::settings::load_scope(&db).unwrap(), Some(Scope::Computer), "a bad folder changes nothing");
+    }
+
+    #[test]
+    fn the_requested_scope_is_checked_without_touching_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Test");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(requested_scope(&ScopeRequest::Unspecified, None).unwrap(), None);
+        assert_eq!(requested_scope(&ScopeRequest::NeedFolder, None).unwrap(), None);
+        assert_eq!(requested_scope(&ScopeRequest::Computer, None).unwrap(), Some(Scope::Computer));
+        assert!(requested_scope(&ScopeRequest::Folder(folder), None).unwrap().unwrap().is_isolated());
+        let missing = requested_scope(&ScopeRequest::Folder(tmp.path().join("missing")), None).unwrap_err();
+        assert!(missing.contains("cannot be used"), "{missing}");
     }
 
     #[test]

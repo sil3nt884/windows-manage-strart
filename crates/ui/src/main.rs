@@ -50,7 +50,7 @@ fn run(elevation: wm_windows_api::token::ElevationStatus) -> Result<(), String> 
     // The user interface thread is a single-threaded COM apartment (shell dialogs, shortcuts).
     let _com = wm_windows_api::shell::ComApartment::initialise().map_err(|e| e.to_string())?;
     let program_data = wm_windows_api::known_folders::program_data().map_err(|e| StartupError::Path(e).to_string())?;
-    let mut startup = startup::initialise(elevation, &program_data).map_err(|e| e.to_string())?;
+    let startup = startup::initialise(elevation, &program_data).map_err(|e| e.to_string())?;
 
     let chosen = if let Some(folder) = &args.scope_folder {
         let folder = wm_core::guard::validate_scope_folder(folder, Some(&startup.data_directory)).map_err(|e| format!("{} cannot be used: {e}", folder.display()))?;
@@ -70,45 +70,43 @@ fn run(elevation: wm_windows_api::token::ElevationStatus) -> Result<(), String> 
     let file = file.unwrap_or_default();
     let request = file.scope_request();
 
-    // Order: command line, then the settings file, then the saved choice, then ask.
-    let (scope, record) = if let Some(s) = chosen {
-        settings::save_scope(&mut startup.database, &s).map_err(|e| e.to_string())?;
-        let _ = settings::log(&startup.database, "scope", Level::Info, &format!("Scope set from the command line. {}", s.describe()));
-        (s, true)
-    } else if let Some(s) = config::apply(&mut startup.database, &request, Some(&startup.data_directory))? {
-        (s, false)
+    // Order: command line, then the settings file, then the saved choice, then ask. Only reads
+    // here: a changed choice is saved by the window, once the index has passed its check.
+    let (scope, record, scope_note) = if let Some(s) = chosen {
+        let note = format!("Scope set from the command line. {}", s.describe());
+        (s, true, Some(note))
+    } else if let Some(s) = config::requested_scope(&request, Some(&startup.data_directory))? {
+        let note = config::scope_note(&s);
+        (s, false, Some(note))
     } else {
         let saved = settings::load_scope(&startup.database)?;
         let had_saved = saved.is_some();
         match config::start_choice(&request, saved, file_exists) {
             StartChoice::Use { scope, record } => {
-                if !had_saved {
-                    settings::save_scope(&mut startup.database, &scope).map_err(|e| e.to_string())?;
-                    let _ = settings::log(&startup.database, "scope", Level::Info, &format!("First start: isolation is off by default. {}", scope.describe()));
-                }
-                (scope, record)
+                let note = (!had_saved).then(|| format!("First start: isolation is off by default. {}", scope.describe()));
+                (scope, record, note)
             }
             StartChoice::AskForFolder => match wm_ui::choose_scope_for_first_start(&startup.data_directory) {
                 Some(Ok(s)) => {
-                    settings::save_scope(&mut startup.database, &s).map_err(|e| e.to_string())?;
-                    let _ = settings::log(&startup.database, "scope", Level::Info, &format!("Isolation folder chosen at start. {}", s.describe()));
-                    (s, true)
+                    let note = format!("Isolation folder chosen at start. {}", s.describe());
+                    (s, true, Some(note))
                 }
                 Some(Err(e)) => return Err(e),
                 None => return Ok(()),
             },
         }
     };
+    let mut notes = Vec::new();
     // Keep the file in step with the scope in force, so it can be read and edited.
     if record && let Some(p) = &config_path {
         let changes = config::scope_changes(&scope);
         let changes: Vec<(&str, &str)> = changes.iter().map(|(k, v)| (*k, v.as_str())).collect();
         if let Err(e) = config::write(p, &changes) {
-            let _ = settings::log(&startup.database, "settings", Level::Warning, &e);
+            notes.push((Level::Warning, "settings", e));
         }
     }
     let user_sid = wm_windows_api::token::current_user_sid().ok();
-    app::run(app::Launch { startup, scope, user_sid, config_path, config_theme: file.theme })
+    app::run(app::Launch { startup, scope, user_sid, config_path, config_theme: file.theme, scope_note, notes })
 }
 
 fn show_error(message: &str) {

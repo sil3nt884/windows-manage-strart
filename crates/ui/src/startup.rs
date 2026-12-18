@@ -46,12 +46,12 @@ pub fn verify_elevation() -> Result<ElevationStatus, StartupError> {
     Ok(status)
 }
 
-/// Steps 2–4: secure the data directory, open and check the index.
+/// Steps 2–3: secure the data directory and open the index. Its integrity check runs in the
+/// background once the window is up (`jobs::Jobs::start`): on a large index it takes seconds.
 pub fn initialise(elevation: ElevationStatus, program_data: &Path) -> Result<Startup, StartupError> {
     let store::IndexLocation { data_directory, outcome: data_directory_outcome, index_path } = store::prepare(program_data)?;
     let database_error = |source| StartupError::Database { path: index_path.clone(), source };
     let database = Database::open(&index_path).map_err(database_error)?;
-    database.quick_check().map_err(database_error)?;
     let schema_version = database.schema_version().map_err(database_error)?;
 
     let privileges = Token::current_process().and_then(|t| t.privileges()).map_err(StartupError::Token)?;
@@ -69,6 +69,24 @@ pub fn initialise(elevation: ElevationStatus, program_data: &Path) -> Result<Sta
     })
 }
 
+/// Where the index's integrity check (`PRAGMA quick_check`) stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Integrity {
+    Checking,
+    Passed(std::time::Duration),
+    Failed(String),
+}
+
+impl Integrity {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Checking => "checking in the background (quick_check); changes wait for it".to_owned(),
+            Self::Passed(took) => format!("passed (quick_check, {:.1} s)", took.as_secs_f64()),
+            Self::Failed(why) => format!("failed: {why}"),
+        }
+    }
+}
+
 /// One row of the status view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusRow {
@@ -77,7 +95,7 @@ pub struct StatusRow {
 }
 
 /// Formats startup facts and index counters for display.
-pub fn status_rows(startup: &Startup, counts: &IndexCounts, volumes: &[VolumeStatus]) -> Vec<StatusRow> {
+pub fn status_rows(startup: &Startup, integrity: &Integrity, counts: &IndexCounts, volumes: &[VolumeStatus]) -> Vec<StatusRow> {
     let row = |item: &str, value: String| StatusRow { item: item.to_owned(), value };
     let e = &startup.elevation;
     let mut rows = vec![
@@ -106,7 +124,7 @@ pub fn status_rows(startup: &Startup, counts: &IndexCounts, volumes: &[VolumeSta
         ),
         row("Index database", startup.index_path.display().to_string()),
         row("Schema version", startup.schema_version.to_string()),
-        row("Integrity check", "passed (quick_check)".to_owned()),
+        row("Integrity check", integrity.describe()),
         row("Volumes in index", counts.volumes.to_string()),
         row("Filesystem entries in index", counts.filesystem_entries.to_string()),
         row("Registry keys in index", counts.registry_keys.to_string()),
@@ -182,7 +200,7 @@ mod tests {
         let startup = sample(tmp.path());
         let counts = IndexCounts::read(&startup.database).unwrap();
         assert_eq!(counts, IndexCounts::default());
-        let rows = status_rows(&startup, &counts, &[]);
+        let rows = status_rows(&startup, &Integrity::Checking, &counts, &[]);
         let get = |item: &str| rows.iter().find(|r| r.item == item).map(|r| r.value.clone()).unwrap();
         assert!(get("Elevation").starts_with("Elevated administrator"));
         assert_eq!(get("Privileges available on request"), "none");
@@ -190,6 +208,10 @@ mod tests {
         assert_eq!(get("Schema version"), wm_database::LATEST_SCHEMA_VERSION.to_string());
         assert_eq!(get("Volumes in index"), "0");
         assert!(get("Volumes").contains("none recorded"));
+        assert!(get("Integrity check").starts_with("checking"));
+        let integrity = |i: Integrity| status_rows(&startup, &i, &counts, &[]).into_iter().find(|r| r.item == "Integrity check").unwrap().value;
+        assert_eq!(integrity(Integrity::Passed(std::time::Duration::from_millis(3140))), "passed (quick_check, 3.1 s)");
+        assert_eq!(integrity(Integrity::Failed("damaged".into())), "failed: damaged");
     }
 
     #[test]

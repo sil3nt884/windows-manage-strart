@@ -80,8 +80,13 @@ fn registrations_become_applications_with_vetted_uninstallers() {
 }
 
 fn probe() -> PathBuf {
+    // The example sits in the profile folder's `examples`; where the test binary sits below the
+    // profile folder depends on the Cargo version (`deps\` before 1.100, `build\…\out\` since).
     let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().parent().unwrap().join("examples").join("launch_probe.exe")
+    exe.ancestors()
+        .map(|dir| dir.join("examples").join("launch_probe.exe"))
+        .find(|p| p.is_file())
+        .expect("the launch_probe example is built with the tests")
 }
 
 #[test]

@@ -26,7 +26,12 @@ The SQL in `migrations/` is the source of truth; this document explains the choi
   `Local\…` for a process without SeCreateGlobalPrivilege), and a long run that sees it after a
   commit pauses 30 ms so the waiter goes first (`wm_database::give_way`).
 * Startup runs `PRAGMA quick_check`; a failure stops indexing, preserves the file, and offers
-  rebuild. `PRAGMA integrity_check` runs in maintenance windows.
+  rebuild. `PRAGMA integrity_check` runs in maintenance windows. The service checks before it
+  starts indexing. The window checks in the background once it is on screen (the check reads the
+  whole file: about 3–6 s for a 613 MB index): searching and reading start at once, while the
+  window's queues that change the index (settings, log, removals, the application inventory)
+  wait for the check and refuse every job if it fails; the window then reports the failure and
+  closes, as it did when the check ran first.
 
 ## 2.2 Identity model for the filesystem
 

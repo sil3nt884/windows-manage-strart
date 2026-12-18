@@ -92,7 +92,7 @@ impl App {
                 app.background.counting = false;
                 app.background.counted = Some(std::time::Instant::now());
                 if let Ok((counts, volumes)) = result {
-                    app.background.counts = status_rows(&app.startup, &counts, &volumes).into_iter().map(|r| (r.item, r.value)).collect();
+                    app.background.counts = status_rows(&app.startup, &app.integrity, &counts, &volumes).into_iter().map(|r| (r.item, r.value)).collect();
                     if app.page == crate::app::PAGE_STATUS {
                         app.refresh_engine_rows();
                     }

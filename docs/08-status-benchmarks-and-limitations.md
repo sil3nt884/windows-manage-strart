@@ -69,6 +69,13 @@ it. Design, verification and limitations: `09-start-menu.md`.
 
 ### Defects found and fixed during this phase
 
+* The window took seconds to appear with isolation off: it ran the index's integrity check
+  (`quick_check`, which reads the whole file) before creating the window. On a 613 MB test index
+  of all of C: (1.45 million entries) that took 5.6 s cold and 3.1 s warm; every other step
+  before the window took under 3 ms. The check now runs in the background and the queues that
+  change the index wait for it (`docs/02-database-schema.md`); the window is on screen in about 0.18 s (debug build,
+  `cargo run -p wm-ui --example startup_timing -- [index]`), most of it creating the controls.
+  The scope chosen at start is saved by the window behind the check too, not before it.
 * The index's write lock was held for long stretches with isolation off: the registry mirror
   read whole subtrees inside one write transaction (`HKLM\SOFTWARE`: about 45 s, and over 30 s
   even when nothing had changed, repeated on every change), and scans took the lock straight back

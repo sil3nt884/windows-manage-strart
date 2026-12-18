@@ -164,6 +164,11 @@ pub struct Launch {
     pub config_path: Option<std::path::PathBuf>,
     /// The theme the settings file asks for, which wins over the saved one.
     pub config_theme: Option<String>,
+    /// Saves `scope` as the saved choice, logging this note, unless it is already saved. Done
+    /// once the index has passed its integrity check, like every change the window makes.
+    pub scope_note: Option<String>,
+    /// Notes from the start for the activity log, written once the check has passed.
+    pub notes: Vec<(wm_core::settings::Level, &'static str, String)>,
 }
 
 pub(crate) struct SearchPage {
@@ -308,6 +313,11 @@ pub(crate) struct App {
     /// Queues for database writes, slow reads and deletion, so the window never waits.
     pub jobs: crate::jobs::Jobs,
     pub background: Background,
+    /// The index's integrity check, run in the background at start.
+    pub integrity: crate::startup::Integrity,
+    /// The scope note from [`Launch::scope_note`], saved by `after_create`.
+    scope_note: Option<String>,
+    start_notes: Vec<(wm_core::settings::Level, &'static str, String)>,
 }
 
 thread_local! {
@@ -830,7 +840,15 @@ impl App {
             theme_mode,
             cards: vec![Vec::new(); PAGE_TITLES.len()],
             page: 0,
-            jobs: crate::jobs::Jobs::start(&launch.startup.index_path),
+            jobs: {
+                let target = hwnd.0 as isize;
+                crate::jobs::Jobs::start(&launch.startup.index_path, move |outcome| {
+                    post(target, Box::new(move |app: &mut App| app.integrity_checked(outcome)));
+                })
+            },
+            integrity: crate::startup::Integrity::Checking,
+            scope_note: launch.scope_note,
+            start_notes: launch.notes,
             background: Background::default(),
             startup: launch.startup,
             scope: launch.scope,
@@ -853,8 +871,22 @@ impl App {
     }
 
     fn after_create(&mut self) {
+        if let Some(note) = self.scope_note.take() {
+            let scope = self.scope.clone();
+            self.jobs.writes.push(move |db| {
+                if let Ok(db) = db {
+                    let _ = wm_core::settings::save_scope_if_changed(db, &scope, &note);
+                }
+            });
+        }
+        for (level, category, note) in std::mem::take(&mut self.start_notes) {
+            self.log(level, category, &note);
+        }
         self.start_engine(None);
         self.start_searcher();
+        // The saved library at once (a read), then the computer's applications read again
+        // (a change, which waits for the integrity check).
+        self.refresh_apps(false);
         self.refresh_apps(true);
         self.refresh_history();
         self.refresh_status();
@@ -1435,6 +1467,32 @@ impl App {
                 let _ = wm_core::settings::log(db, &category, level, &message);
             }
         });
+    }
+
+    /// The integrity check finished. A damaged index is reported and the window closes, as it
+    /// did when the check ran before the window: nothing was or will be written to it.
+    fn integrity_checked(&mut self, outcome: Result<std::time::Duration, String>) {
+        use crate::startup::Integrity;
+        self.integrity = match outcome {
+            Ok(took) => Integrity::Passed(took),
+            Err(why) => Integrity::Failed(why),
+        };
+        if let Integrity::Failed(why) = &self.integrity {
+            gui::error(self.hwnd, why);
+            // SAFETY: closing our own window, once this message has been handled.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        for (item, value) in &mut self.background.counts {
+            if item == "Integrity check" {
+                *value = self.integrity.describe();
+            }
+        }
+        if self.page == PAGE_STATUS {
+            self.refresh_engine_rows();
+        }
     }
 
     /// After the window is gone: the running deletion finishes and queued ones are dropped,

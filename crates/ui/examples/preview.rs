@@ -271,7 +271,7 @@ fn main() {
         post(WM_CLOSE, 0, 0);
     });
     let user_sid = wm_windows_api::token::current_user_sid().ok();
-    if let Err(e) = wm_ui::app::run(wm_ui::app::Launch { startup, scope, user_sid, config_path: Some(config), config_theme: None }) {
+    if let Err(e) = wm_ui::app::run(wm_ui::app::Launch { startup, scope, user_sid, config_path: Some(config), config_theme: None, scope_note: None, notes: Vec::new() }) {
         eprintln!("{e}");
     }
     let _ = scope_dir;
