@@ -87,9 +87,10 @@ operation running finishes, queued operations are dropped and queued writes are 
 Indexing runs inside the application while it is open. To keep the index current all the time,
 install the service: run `windows-manager-start.exe --install-service` (Windows asks for
 administrator permission), or `windows-manager-svc.exe --install` from an administrator prompt.
-Both register the service if needed and start it, and the application then uses it. It is a
-manual-start service: after a restart, run the same command again or start "Windows Manager
-indexing engine" in Services.
+Both register the service if needed, set it to start with Windows and start it (or restart it,
+so it reads changed settings), and the application then uses it. It is a delayed automatic
+start: Windows starts it shortly after the services needed to sign in, so it does not slow down
+starting the computer; Start menu file search answers once it runs.
 
 ## Start menu
 
@@ -119,8 +120,8 @@ rights through their manifests and refuse to start without them. On first run th
 
 `windows-manager-svc.exe`:
 
-* `--install` / `--uninstall`: registers (if needed) and starts, or stops and removes, the Windows
-  service (demand start);
+* `--install` / `--uninstall`: registers (if needed), sets to start with Windows (delayed
+  automatic start) and starts, or stops and removes, the Windows service;
 * `--console run`: runs the indexing engine in the console until Ctrl+C;
 * `--console status`: asks the running engine for its status;
 * `--console volumes`, `--console scan [--volume C:] [--low-impact]`: as in phase 2.

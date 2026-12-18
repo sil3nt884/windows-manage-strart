@@ -4,10 +4,13 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, NO_ERROR};
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, ENUM_SERVICE_TYPE,
+    QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_DELAYED_AUTO_START_INFO, SERVICE_ERROR, SERVICE_NO_CHANGE,
+    SERVICE_QUERY_CONFIG, DeleteService, OpenSCManagerW, OpenServiceW,
     QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
     SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
     SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING,
     SERVICE_START, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
     StartServiceW,
@@ -31,9 +34,9 @@ fn manager(access: u32) -> Result<Sc, OsError> {
     Ok(Sc(unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }.context("OpenSCManagerW")?))
 }
 
-/// Registers a demand-start service running as LocalSystem. `command_line` is the complete,
-/// quoted command line. Returns `false` when a service of that name was already registered (it
-/// is left as it is).
+/// Registers a service running as LocalSystem that starts with Windows (see
+/// [`set_automatic_start`]). `command_line` is the complete, quoted command line. Returns
+/// `false` when a service of that name was already registered (it is left as it is).
 pub fn install(name: &str, display: &str, command_line: &str) -> Result<bool, OsError> {
     let scm = manager(SC_MANAGER_CREATE_SERVICE)?;
     let (n, d, c) = (wide::WideZ::new(name), wide::WideZ::new(display), wide::WideZ::new(command_line));
@@ -45,7 +48,7 @@ pub fn install(name: &str, display: &str, command_line: &str) -> Result<bool, Os
             d.as_pcwstr(),
             SERVICE_ALL_ACCESS,
             SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_DEMAND_START,
+            SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
             c.as_pcwstr(),
             PCWSTR::null(),
@@ -63,6 +66,69 @@ pub fn install(name: &str, display: &str, command_line: &str) -> Result<bool, Os
         Err(e) if e.code() == ERROR_SERVICE_EXISTS.to_hresult() => Ok(false),
         Err(e) => Err(OsError::new("CreateServiceW", e)),
     }
+}
+
+/// Makes a service start with Windows, as a delayed automatic start: Windows starts it shortly
+/// after the services needed to sign in, so it does not slow down starting the computer.
+pub fn set_automatic_start(name: &str) -> Result<(), OsError> {
+    let scm = manager(SC_MANAGER_CONNECT)?;
+    let n = wide::WideZ::new(name);
+    // SAFETY: NUL-terminated name; handle closed by Sc.
+    let svc = Sc(unsafe { OpenServiceW(scm.0, n.as_pcwstr(), SERVICE_CHANGE_CONFIG) }.context("OpenServiceW")?);
+    // SAFETY: valid handle; every other setting is left unchanged.
+    unsafe {
+        ChangeServiceConfigW(
+            svc.0,
+            ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+            SERVICE_AUTO_START,
+            SERVICE_ERROR(SERVICE_NO_CHANGE),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    }
+    .context("ChangeServiceConfigW")?;
+    let delayed = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: true.into() };
+    // SAFETY: valid handle; the structure lives for the call.
+    unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, Some((&raw const delayed).cast())) }
+        .context("ChangeServiceConfig2W")?;
+    Ok(())
+}
+
+/// How a service starts: `None` if it is not installed, else (starts with Windows, delayed).
+pub fn start_settings(name: &str) -> Result<Option<(bool, bool)>, OsError> {
+    let scm = manager(SC_MANAGER_CONNECT)?;
+    let n = wide::WideZ::new(name);
+    // SAFETY: NUL-terminated name.
+    let svc = match unsafe { OpenServiceW(scm.0, n.as_pcwstr(), SERVICE_QUERY_CONFIG) } {
+        Ok(h) => Sc(h),
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => return Ok(None),
+        Err(e) => return Err(OsError::new("OpenServiceW", e)),
+    };
+    // The configuration is followed by its strings; 8 KiB holds any of them (aligned for the structure).
+    let mut buffer = vec![0u64; 1024];
+    let mut needed = 0u32;
+    // SAFETY: valid handle; the buffer is as large as stated and aligned for the structure.
+    unsafe { QueryServiceConfigW(svc.0, Some(buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()), 8192, &mut needed) }
+        .context("QueryServiceConfigW")?;
+    // SAFETY: filled by the call above.
+    let automatic = unsafe { (*buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()).dwStartType } == SERVICE_AUTO_START;
+    let mut delayed = SERVICE_DELAYED_AUTO_START_INFO::default();
+    // SAFETY: valid handle; the structure's size is given.
+    unsafe {
+        QueryServiceConfig2W(
+            svc.0,
+            SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+            Some(std::slice::from_raw_parts_mut((&raw mut delayed).cast::<u8>(), size_of::<SERVICE_DELAYED_AUTO_START_INFO>())),
+            &mut needed,
+        )
+    }
+    .context("QueryServiceConfig2W")?;
+    Ok(Some((automatic, delayed.fDelayedAutostart.as_bool())))
 }
 
 /// Starts a service. Starting one that already runs is not an error.

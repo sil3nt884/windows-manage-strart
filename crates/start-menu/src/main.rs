@@ -139,7 +139,7 @@ fn install_service() {
             std::thread::sleep(std::time::Duration::from_secs(3));
             match (code, system::service_running()) {
                 (0, Some(true)) => say(
-                    "The indexing service is installed and running. Start menu search now works while Windows Manager is closed.\n\nIt does not start by itself after a restart: run this again, or start \"Windows Manager indexing engine\" in Services.",
+                    "The indexing service is installed and running. Start menu search now works while Windows Manager is closed.\n\nIt starts with Windows from now on, shortly after you sign in.",
                     MB_ICONINFORMATION,
                 ),
                 (_, Some(_)) => say(

@@ -23,8 +23,9 @@ Usage:
   windows-manager-svc --console status
       Ask a running engine (service or console) for its status.
   windows-manager-svc --install
-      Register the engine as the demand-start service \"WindowsManagerEngine\" (LocalSystem)
-      if it is not registered yet, and start it.
+      Register the engine as the service \"WindowsManagerEngine\" (LocalSystem) if it is not
+      registered yet, set it to start with Windows (delayed automatic start), and start it
+      (restart it if it runs).
   windows-manager-svc --uninstall
       Stop and remove the service. The index is kept.
 

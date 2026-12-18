@@ -102,8 +102,7 @@ current all the time, run:
 
 Windows asks for administrator permission. From an administrator prompt,
 `windows-manager-svc.exe --install` does the same. Either way the service is registered if
-needed and started. It does not start by itself after a restart: run the command again, or start
-"Windows Manager indexing engine" in Services. `windows-manager-svc.exe --uninstall` removes it. The service reads the scope (and `windows-manager.ini`) when it starts, so restart it
+needed, set to start with Windows (shortly after sign-in) and started. `windows-manager-svc.exe --uninstall` removes it. The service reads the scope (and `windows-manager.ini`) when it starts, so restart it
 after changing the scope.
 
 ## 6. The Start menu (`windows-manager-start.exe`)

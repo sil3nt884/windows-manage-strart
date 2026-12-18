@@ -69,14 +69,17 @@ fn run(command: Command) -> Result<(), String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let line = format!("\"{}\" --service", exe.display());
             let new = wm_windows_api::service::install(SERVICE_NAME, SERVICE_DISPLAY_NAME, &line).map_err(|e| e.to_string())?;
-            println!("{}", if new { format!("Installed the service {SERVICE_NAME} (manual start).") } else { format!("The service {SERVICE_NAME} was already installed.") });
+            println!("{}", if new { format!("Installed the service {SERVICE_NAME}.") } else { format!("The service {SERVICE_NAME} was already installed.") });
+            // Also for a service installed by an older version, which started only by hand.
+            wm_windows_api::service::set_automatic_start(SERVICE_NAME).map_err(|e| format!("It could not be set to start with Windows: {e}"))?;
+            println!("It starts with Windows (delayed automatic start).");
             // Already installed: restart it, so it reads windows-manager.ini and the saved scope again.
             if !new {
                 wm_windows_api::service::stop(SERVICE_NAME).map_err(|e| format!("It did not stop for a restart: {e}"))?;
                 println!("Stopped it to restart it with the current settings.");
             }
             wm_windows_api::service::start(SERVICE_NAME).map_err(|e| format!("Installed, but it did not start: {e}"))?;
-            println!("Started it. After a restart, start it again from Services or with --install.");
+            println!("Started it.");
             return Ok(());
         }
         Command::Uninstall => {
