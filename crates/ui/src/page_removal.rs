@@ -10,7 +10,7 @@ use wm_removal::model::{Confidence, Mode, Plan, Strategy, TargetKind};
 use wm_removal::planner::{AppFacts, Environment, plan};
 use wm_windows_api::known_folders::{KnownFolder, known_folder};
 
-use crate::app::{App, Done, spawn};
+use crate::app::{App, queue_then};
 use crate::gui;
 use crate::model;
 
@@ -192,20 +192,24 @@ impl App {
         if !gui::confirm(self.hwnd, &text) {
             return;
         }
-        let (index, scope, data) = (self.index_path(), self.scope.clone(), self.data_dir());
-        gui::set_text(self.removal.summary, &format!("Removing {count} items for {}…", p.application_name));
+        let (scope, data) = (self.scope.clone(), self.data_dir());
+        let ahead = self.jobs.work.waiting();
+        let waiting = if ahead > 0 { format!(" (after {ahead} earlier operation{})", if ahead == 1 { "" } else { "s" }) } else { String::new() };
+        gui::set_text(self.removal.summary, &format!("Removing {count} items for {}{waiting}…", p.application_name));
         gui::enable(self.removal.execute, false);
-        spawn(self.hwnd, move || {
-            let result = (|| -> Result<wm_removal::execute::Report, String> {
+        queue_then(
+            &self.jobs.work,
+            self.hwnd,
+            move |db| -> Result<wm_removal::execute::Report, String> {
+                let db = db.map_err(str::to_owned)?;
                 let _com = wm_windows_api::shell::ComApartment::initialise().map_err(|e| e.to_string())?;
-                let mut db = wm_database::Database::open(&index).map_err(|e| e.to_string())?;
                 let paths = PathGuard::new(&scope, Some(&data)).map_err(|e| e.to_string())?;
                 let registry = RegistryGuard::new(&scope);
                 let ex = Executor { paths: &paths, registry: &registry, quarantine_root: data.join("Quarantine") };
-                let job = save_plan(&mut db, &p).map_err(|e| e.to_string())?;
-                ex.run(&mut db, job).map_err(|e| e.to_string())
-            })();
-            Box::new(move |app: &mut App| {
+                let job = save_plan(db, &p).map_err(|e| e.to_string())?;
+                ex.run(db, job).map_err(|e| e.to_string())
+            },
+            |app, result| {
                 match result {
                     Ok(report) => {
                         let done = report.items.iter().filter(|i| i.done).count();
@@ -228,33 +232,40 @@ impl App {
                 }
                 app.refresh_history();
                 app.refresh_apps(false);
-            }) as Done
-        });
+            },
+        );
     }
 
     pub(crate) fn refresh_history(&mut self) {
-        match history(self.startup.database.connection(), 1000) {
-            Ok(h) => {
-                let rows = h.iter().map(|x| model::history_row(x, self.utc_offset)).collect();
-                let icons = h.iter().map(|x| crate::icons::for_target(wm_removal::model::TargetKind::parse(&x.kind), &x.target)).collect();
-                self.removal.history = h;
-                self.removal.history_table.set_rows_with_icons(rows, icons);
-            }
-            Err(e) => gui::set_text(self.removal.history_label, &format!("History could not be read: {e}")),
-        }
+        queue_then(
+            &self.jobs.reads,
+            self.hwnd,
+            |db| db.map_err(str::to_owned).and_then(|db| history(db.connection(), 1000).map_err(|e| e.to_string())),
+            |app, result| match result {
+                Ok(h) => {
+                    let rows = h.iter().map(|x| model::history_row(x, app.utc_offset)).collect();
+                    let icons = h.iter().map(|x| crate::icons::for_target(wm_removal::model::TargetKind::parse(&x.kind), &x.target)).collect();
+                    app.removal.history = h;
+                    app.removal.history_table.set_rows_with_icons(rows, icons);
+                }
+                Err(e) => gui::set_text(app.removal.history_label, &format!("History could not be read: {e}")),
+            },
+        );
     }
 
-    fn executor_task(&mut self, label: &'static str, work: impl FnOnce(&Executor<'_>, &mut wm_database::Database) -> Result<String, String> + Send + 'static) {
-        let (index, scope, data) = (self.index_path(), self.scope.clone(), self.data_dir());
-        spawn(self.hwnd, move || {
-            let result = (|| -> Result<String, String> {
-                let mut db = wm_database::Database::open(&index).map_err(|e| e.to_string())?;
+    pub(crate) fn executor_task(&mut self, label: &'static str, work: impl FnOnce(&Executor<'_>, &mut wm_database::Database) -> Result<String, String> + Send + 'static) {
+        let (scope, data) = (self.scope.clone(), self.data_dir());
+        queue_then(
+            &self.jobs.work,
+            self.hwnd,
+            move |db| -> Result<String, String> {
+                let db = db.map_err(str::to_owned)?;
                 let paths = PathGuard::new(&scope, Some(&data)).map_err(|e| e.to_string())?;
                 let registry = RegistryGuard::new(&scope);
                 let ex = Executor { paths: &paths, registry: &registry, quarantine_root: data.join("Quarantine") };
-                work(&ex, &mut db)
-            })();
-            Box::new(move |app: &mut App| {
+                work(&ex, db)
+            },
+            move |app, result| {
                 match result {
                     Ok(m) => {
                         app.log(Level::Info, "recovery", &format!("{label}: {m}"));
@@ -263,8 +274,8 @@ impl App {
                     Err(e) => gui::error(app.hwnd, &e),
                 }
                 app.refresh_history();
-            }) as Done
-        });
+            },
+        );
     }
 
     pub(crate) fn history_restore(&mut self) {

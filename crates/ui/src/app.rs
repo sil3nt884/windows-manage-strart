@@ -96,6 +96,8 @@ pub(crate) mod id {
     pub const D_FOLDER: u16 = 406;
     pub const D_CLEAN: u16 = 407;
     pub const D_CANCEL: u16 = 408;
+    pub const D_DELETE: u16 = 409;
+    pub const D_RESTART: u16 = 410;
     pub const ST_TABLE: u16 = 500;
     pub const ST_ACTIVITY: u16 = 501;
     pub const ST_PAUSE: u16 = 502;
@@ -237,13 +239,20 @@ pub(crate) struct DiskPage {
     pub sorted: Option<Arc<wm_disk::sort::Sorted>>,
     /// The kind opened in the "By kind" view.
     pub kind: Option<wm_disk::sort::Kind>,
+    /// Deleted (or being deleted) since the folder was measured: left out of the lists.
+    pub hidden: std::collections::HashSet<PathBuf>,
+    /// What the Storage page shows: from the last measurement, this session's or a saved one.
+    pub summary: Option<crate::storage_view::Summary>,
 }
 
 pub(crate) struct StoragePage {
     pub view: HWND,
     pub refresh: HWND,
-    /// Measuring was started for the page (once, until the scope or folder changes).
+    /// The saved measurement was looked for, or measuring was started (once, until the
+    /// scope or folder changes).
     pub requested: bool,
+    /// The saved measurement is being read.
+    pub loading: bool,
 }
 
 pub(crate) struct StatusPage {
@@ -251,6 +260,25 @@ pub(crate) struct StatusPage {
     pub activity_label: HWND,
     pub activity: Table,
     pub buttons: Vec<HWND>,
+}
+
+/// How starting indexing ended (the service, an engine in the application, or why not) and
+/// what to record about it.
+type EngineStart = (Result<Option<Engine>, String>, Vec<(wm_core::settings::Level, String)>);
+
+/// State of the work done in the background for the window.
+#[derive(Default)]
+pub(crate) struct Background {
+    /// The service's last status answer, asked in the background.
+    pub engine_cache: Vec<(String, String)>,
+    /// The service is being asked for its status.
+    pub engine_polling: bool,
+    /// Counts the starts of indexing; a start that finishes after a newer one is stopped again.
+    pub engine_generation: u64,
+    /// Index counts for the Status page, measured in the background.
+    pub counts: Vec<(String, String)>,
+    pub counted: Option<std::time::Instant>,
+    pub counting: bool,
 }
 
 pub(crate) struct App {
@@ -277,6 +305,9 @@ pub(crate) struct App {
     pub disk: DiskPage,
     pub storage: StoragePage,
     pub status: StatusPage,
+    /// Queues for database writes, slow reads and deletion, so the window never waits.
+    pub jobs: crate::jobs::Jobs,
+    pub background: Background,
 }
 
 thread_local! {
@@ -300,6 +331,21 @@ pub(crate) fn spawn(hwnd: HWND, work: impl FnOnce() -> Done + Send + 'static) {
     std::thread::spawn(move || {
         let done = work();
         post(target, done);
+    });
+}
+
+/// Runs `work` on `queue` behind the jobs already there, then applies its result on the
+/// window's thread with `then`.
+pub(crate) fn queue_then<T: Send + 'static>(
+    queue: &crate::jobs::Queue,
+    hwnd: HWND,
+    work: impl FnOnce(crate::jobs::Db<'_>) -> T + Send + 'static,
+    then: impl FnOnce(&mut App, T) + Send + 'static,
+) {
+    let target = hwnd.0 as isize;
+    queue.push(move |db| {
+        let result = work(db);
+        post(target, Box::new(move |app: &mut App| then(app, result)));
     });
 }
 
@@ -736,7 +782,9 @@ impl App {
             buttons: vec![
                 b("Open", id::D_OPEN, glyph::OPEN),
                 b("Open folder", id::D_FOLDER, glyph::FOLDER_OPEN),
-                styled("Review cleanup…", id::D_CLEAN, glyph::DELETE, Style::Danger),
+                styled("Delete now", id::D_DELETE, glyph::DELETE, Style::Danger),
+                b("Delete at restart…", id::D_RESTART, glyph::POWER),
+                b("Review cleanup…", id::D_CLEAN, glyph::CHECKS),
                 b("Cancel", id::D_CANCEL, glyph::CANCEL),
             ],
             root: disk_root,
@@ -748,8 +796,10 @@ impl App {
             duplicates: None,
             sorted: None,
             kind: None,
+            hidden: std::collections::HashSet::new(),
+            summary: None,
         };
-        let storage = StoragePage { view: crate::storage_view::create(hwnd), refresh: b("Refresh", id::SG_REFRESH, glyph::REFRESH), requested: false };
+        let storage = StoragePage { view: crate::storage_view::create(hwnd), refresh: b("Refresh", id::SG_REFRESH, glyph::REFRESH), requested: false, loading: false };
         let activity_label = gui::label(hwnd, "Activity");
         theme::mark_strong(activity_label);
         let status = StatusPage {
@@ -780,6 +830,8 @@ impl App {
             theme_mode,
             cards: vec![Vec::new(); PAGE_TITLES.len()],
             page: 0,
+            jobs: crate::jobs::Jobs::start(&launch.startup.index_path),
+            background: Background::default(),
             startup: launch.startup,
             scope: launch.scope,
             user_sid: launch.user_sid,
@@ -801,7 +853,7 @@ impl App {
     }
 
     fn after_create(&mut self) {
-        self.start_engine();
+        self.start_engine(None);
         self.start_searcher();
         self.refresh_apps(true);
         self.refresh_history();
@@ -874,7 +926,12 @@ impl App {
 
     pub(crate) fn set_theme_mode(&mut self, mode: Mode) {
         self.theme_mode = mode;
-        let _ = wm_core::settings::set(&self.startup.database, Mode::SETTING, mode.as_str());
+        let value = mode.as_str().to_owned();
+        self.jobs.writes.push(move |db| {
+            if let Ok(db) = db {
+                let _ = wm_core::settings::set(db, Mode::SETTING, &value);
+            }
+        });
         self.write_config(&[("theme", mode.as_str())]);
         self.restyle();
     }
@@ -1151,6 +1208,8 @@ impl App {
             id::D_OPEN => self.disk_open(false),
             id::D_FOLDER => self.disk_open(true),
             id::D_CLEAN => self.disk_cleanup(),
+            id::D_DELETE => self.disk_delete(false),
+            id::D_RESTART => self.disk_delete(true),
             id::D_CANCEL => self.disk.cancel.store(true, std::sync::atomic::Ordering::Relaxed),
             id::ST_PAUSE => self.engine_control(wm_engine::Control::Pause),
             id::ST_RESUME => self.engine_control(wm_engine::Control::Resume),
@@ -1187,6 +1246,7 @@ impl App {
     /// Space ticks or clears the selected plan rows; Ctrl+A selects every row.
     fn list_key(&mut self, control: u16, key: u16) {
         const VK_SPACE: u16 = 0x20;
+        const VK_DELETE: u16 = 0x2E;
         // SAFETY: reads the keyboard state of this thread.
         let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
         if ctrl && key == u16::from(b'A') {
@@ -1197,6 +1257,10 @@ impl App {
                 id::D_TABLE => self.disk.table.select_all(),
                 _ => {}
             }
+        } else if key == VK_DELETE && control == id::D_TABLE {
+            // SAFETY: reads the keyboard state of this thread.
+            let shift = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) } < 0;
+            self.disk_delete(shift);
         } else if key == VK_SPACE && control == id::R_PLAN {
             let rows = self.removal.plan_table.selected_all();
             self.removal_toggle_rows(&rows);
@@ -1210,6 +1274,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.poll_service();
         if self.page == PAGE_STATUS {
             self.refresh_engine_rows();
         }
@@ -1245,30 +1310,87 @@ impl App {
         }
     }
 
-    pub(crate) fn start_engine(&mut self) {
-        if ipc::send(Request::Status, 300).is_ok() {
-            self.engine = EngineLink::Service;
+    /// Starts indexing for the scope in the background: the service if it answers, otherwise
+    /// inside the application. `old`, an engine being replaced, is stopped there first, so the
+    /// window never waits for a scan to wind down.
+    pub(crate) fn start_engine(&mut self, old: Option<Engine>) {
+        use wm_core::settings::Level;
+        self.background.engine_generation += 1;
+        let generation = self.background.engine_generation;
+        self.engine = EngineLink::Stopped("starting".into());
+        let (scope, index) = (self.scope.clone(), self.startup.index_path.clone());
+        queue_then(
+            &self.jobs.writes,
+            self.hwnd,
+            move |db| {
+                if let Some(e) = old {
+                    e.stop();
+                }
+                let mut notes = Vec::new();
+                if ipc::send(Request::Status, 300).is_ok() {
+                    return (Ok(None), notes);
+                }
+                if let Err(e) = wm_engine::ensure_scope_registry_key(&scope) {
+                    notes.push((Level::Warning, format!("The test registry key could not be created: {e}")));
+                }
+                let result = db.map_err(str::to_owned).and_then(|db| wm_engine::plan_for_scope(db, &scope));
+                match result {
+                    Ok(plan) => {
+                        notes.push((Level::Info, format!("Indexing started in the application. {}", scope.describe())));
+                        (Ok(Some(Engine::start(&index, plan))), notes)
+                    }
+                    Err(e) => {
+                        notes.push((Level::Error, format!("Indexing could not start: {e}")));
+                        (Err(e), notes)
+                    }
+                }
+            },
+            move |app, (result, notes): EngineStart| {
+                for (level, note) in notes {
+                    app.log(level, "service", &note);
+                }
+                if generation != app.background.engine_generation {
+                    // A newer start replaced this one while it ran.
+                    if let Ok(Some(e)) = result {
+                        app.jobs.writes.push(move |_| e.stop());
+                    }
+                    return;
+                }
+                app.engine = match result {
+                    Ok(None) => EngineLink::Service,
+                    Ok(Some(e)) => EngineLink::Embedded(e),
+                    Err(e) => EngineLink::Stopped(e),
+                };
+                if app.page == PAGE_STATUS {
+                    app.refresh_engine_rows();
+                }
+            },
+        );
+    }
+
+    /// Asks the service for its status in the background (once at a time); `engine_lines`
+    /// shows the last answer.
+    fn poll_service(&mut self) {
+        if !matches!(self.engine, EngineLink::Service) || self.background.engine_polling {
             return;
         }
-        if let Err(e) = wm_engine::ensure_scope_registry_key(&self.scope) {
-            self.log(wm_core::settings::Level::Warning, "service", &format!("The test registry key could not be created: {e}"));
-        }
-        match wm_engine::plan_for_scope(&mut self.startup.database, &self.scope) {
-            Ok(plan) => {
-                self.engine = EngineLink::Embedded(Engine::start(&self.startup.index_path, plan));
-                self.log(wm_core::settings::Level::Info, "service", &format!("Indexing started in the application. {}", self.scope.describe()));
-            }
-            Err(e) => {
-                self.log(wm_core::settings::Level::Error, "service", &format!("Indexing could not start: {e}"));
-                self.engine = EngineLink::Stopped(e);
-            }
-        }
+        self.background.engine_polling = true;
+        queue_then(
+            &self.jobs.reads,
+            self.hwnd,
+            |_| ipc::send(Request::Status, 500).unwrap_or_else(|e| vec![("service".into(), format!("not answering: {e}"))]),
+            |app, lines| {
+                app.background.engine_polling = false;
+                app.background.engine_cache = lines;
+            },
+        );
     }
 
     pub(crate) fn engine_lines(&self) -> Vec<(String, String)> {
         match &self.engine {
             EngineLink::Embedded(e) => ipc::parse_reply(ipc::format_status(&e.status()).as_bytes()).unwrap_or_default(),
-            EngineLink::Service => ipc::send(Request::Status, 500).unwrap_or_else(|e| vec![("service".into(), format!("not answering: {e}"))]),
+            EngineLink::Service if self.background.engine_cache.is_empty() => vec![("state".into(), "asking the service…".into())],
+            EngineLink::Service => self.background.engine_cache.clone(),
             EngineLink::Stopped(why) => vec![("state".into(), format!("not running: {why}"))],
         }
     }
@@ -1289,23 +1411,38 @@ impl App {
     fn engine_control(&mut self, c: wm_engine::Control) {
         match &self.engine {
             EngineLink::Embedded(e) => e.control(c),
-            EngineLink::Service => {
-                if let Err(e) = ipc::send(Request::Control(c), 2000) {
-                    gui::error(self.hwnd, &format!("The service did not accept the request: {e}"));
-                }
-            }
+            EngineLink::Service => queue_then(
+                &self.jobs.reads,
+                self.hwnd,
+                move |_| ipc::send(Request::Control(c), 2000).map(|_| ()).map_err(|e| e.to_string()),
+                |app, r| {
+                    if let Err(e) = r {
+                        gui::error(app.hwnd, &format!("The service did not accept the request: {e}"));
+                    }
+                    app.refresh_engine_rows();
+                },
+            ),
             EngineLink::Stopped(why) => gui::error(self.hwnd, &format!("Indexing is not running: {why}")),
         }
         self.refresh_engine_rows();
     }
 
+    /// Records activity. The write is queued; the window does not wait for it.
     pub(crate) fn log(&self, level: wm_core::settings::Level, category: &str, message: &str) {
-        let _ = wm_core::settings::log(&self.startup.database, category, level, message);
+        let (category, message) = (category.to_owned(), message.to_owned());
+        self.jobs.writes.push(move |db| {
+            if let Ok(db) = db {
+                let _ = wm_core::settings::log(db, &category, level, &message);
+            }
+        });
     }
 
+    /// After the window is gone: the running deletion finishes and queued ones are dropped,
+    /// queued writes are made, then indexing stops.
     fn shutdown(self: Box<Self>) {
         let app = *self;
         drop(app.search.searcher);
+        app.jobs.finish();
         if let EngineLink::Embedded(e) = app.engine {
             e.stop();
         }

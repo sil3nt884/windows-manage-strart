@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
@@ -115,17 +116,23 @@ fn icon_key(target: &str, px: u32) -> String {
 /// A file search: its generation (newer searches replace older ones) and the query.
 type Search = (u64, String);
 
-fn start_workers() -> (Sender<Job>, Sender<Search>) {
-    let (jobs, job_rx): (Sender<Job>, Receiver<Job>) = channel();
-    let _ = std::thread::Builder::new().name("wm-start-data".into()).spawn(move || {
-        let _com = system::ComApartment::initialise();
-        while let Ok(job) = job_rx.recv() {
-            match job {
-                Job::Load { picture_px } => deliver(Done::Loaded(Box::new(load_all(picture_px)))),
-                Job::Icon { target, px } => deliver(Done::Icon { key: icon_key(&target, px), pixels: system::icon(&target, px) }),
+/// The data thread (the program list takes half a second to read), the icon thread (so icons
+/// never wait behind the program list) and the file-search thread.
+fn start_workers() -> (Sender<Job>, Sender<Job>, Sender<Search>) {
+    let worker = |name: &str| {
+        let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
+        let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let _com = system::ComApartment::initialise();
+            while let Ok(job) = rx.recv() {
+                match job {
+                    Job::Load { picture_px } => deliver(Done::Loaded(Box::new(load_all(picture_px)))),
+                    Job::Icon { target, px } => deliver(Done::Icon { key: icon_key(&target, px), pixels: system::icon(&target, px) }),
+                }
             }
-        }
-    });
+        });
+        tx
+    };
+    let (jobs, icons) = (worker("wm-start-data"), worker("wm-start-icons"));
     let (searches, search_rx): (Sender<Search>, Receiver<Search>) = channel();
     let _ = std::thread::Builder::new().name("wm-start-search".into()).spawn(move || {
         while let Ok(mut request) = search_rx.recv() {
@@ -137,8 +144,20 @@ fn start_workers() -> (Sender<Job>, Sender<Search>) {
             deliver(Done::Files { generation, result });
         }
     });
-    (jobs, searches)
+    (jobs, icons, searches)
 }
+
+/// How long a loaded program list is used before opening the menu reads it again.
+const RELOAD_AFTER: Duration = Duration::from_secs(60);
+
+/// Whether opening the menu should read the program list again.
+fn should_reload(loaded_at: Option<Instant>, loading: bool, now: Instant) -> bool {
+    !loading && loaded_at.is_none_or(|t| now.saturating_duration_since(t) >= RELOAD_AFTER)
+}
+
+/// How long after the menu opened by a Start click (without the hotkey) a late hotkey is the
+/// same click, not a second one.
+const LATE_HOTKEY: Duration = Duration::from_millis(600);
 
 /// Explains a failed file search in the menu.
 pub fn file_note(error: &str) -> String {
@@ -196,8 +215,17 @@ struct Ui {
     /// The pointer is over the scroll bar.
     bar_hot: bool,
     jobs: Sender<Job>,
+    icons: Sender<Job>,
     searches: Sender<Search>,
     buttons: Arc<Mutex<Vec<RECT>>>,
+    /// When the program list was last read, and whether it is being read now.
+    loaded_at: Option<Instant>,
+    loading: bool,
+    /// A newer program list that came while the menu was open: applied when it closes, so
+    /// nothing moves under the pointer.
+    pending: Option<Box<Loaded>>,
+    /// When a Start click opened the menu without the hotkey.
+    opened_by_click: Option<Instant>,
 }
 
 thread_local! {
@@ -329,6 +357,41 @@ impl Ui {
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
+    /// Asks for the icons the menu shows when it opens, so they are ready before it does.
+    fn prefetch_icons(&mut self) {
+        let scale = self.scale();
+        for row in &self.layout.rows {
+            let Some(t) = &row.icon else { continue };
+            let px = (row.icon_size * scale).round() as u32;
+            let key = icon_key(t, px);
+            if !self.pixels.contains_key(&key) && self.requested.insert(key) {
+                let _ = self.icons.send(Job::Icon { target: t.clone(), px });
+            }
+        }
+    }
+
+    /// Reads the program list again in the background, unless it is recent.
+    fn reload_if_old(&mut self, picture_px: u32) {
+        if should_reload(self.loaded_at, self.loading, Instant::now()) {
+            self.loading = true;
+            let _ = self.jobs.send(Job::Load { picture_px });
+        }
+    }
+
+    fn apply_loaded(&mut self, l: Loaded) {
+        let first_run = self.store_path.as_ref().is_some_and(|p| !p.exists());
+        self.loaded = Some(l);
+        self.picture = None;
+        self.rebuild_tree();
+        if first_run {
+            seed_pins(self);
+        }
+        self.refresh_lists();
+        if !self.visible {
+            self.prefetch_icons();
+        }
+    }
+
     fn refresh_lists(&mut self) {
         let (programs, usage) = self.loaded.as_ref().map_or((&[][..], &[][..]), |l| (&l.programs[..], &l.usage[..]));
         self.frequent = model::frequent(&self.store, usage, programs, model::FREQUENT);
@@ -412,7 +475,7 @@ impl Ui {
             backdrop: self.backdrop,
             scrollbar_hot: self.bar_hot || self.drag.is_some(),
         };
-        let (bitmaps, pixels, requested, jobs) = (&mut self.bitmaps, &self.pixels, &mut self.requested, &self.jobs);
+        let (bitmaps, pixels, requested, jobs) = (&mut self.bitmaps, &self.pixels, &mut self.requested, &self.icons);
         let mut icon = |t: &str, dips: f32| -> Option<ID2D1Bitmap> {
             let px = (dips * scale).round() as u32;
             let key = icon_key(t, px);
@@ -529,7 +592,7 @@ fn show_menu() {
         ui.drag = None;
         ui.refresh_lists();
         let px = (32.0 * ui.scale()).round() as u32;
-        let _ = ui.jobs.send(Job::Load { picture_px: px.max(32) });
+        ui.reload_if_old(px.max(32));
         let buttons = ui.buttons.lock().map(|b| b.clone()).unwrap_or_default();
         Some((ui.hwnd, placement(&buttons)))
     })
@@ -580,6 +643,9 @@ fn hide_menu() {
         ui.visible = false;
         ui.query.clear();
         ui.generation += 1;
+        if let Some(l) = ui.pending.take() {
+            ui.apply_loaded(*l);
+        }
         // SAFETY: valid window.
         unsafe {
             let _ = KillTimer(Some(ui.hwnd), CARET_TIMER);
@@ -955,15 +1021,14 @@ fn take_inbox() {
         for d in done {
             match d {
                 Done::Loaded(l) => {
-                    let first_run = ui.store_path.as_ref().is_some_and(|p| !p.exists());
-                    ui.loaded = Some(*l);
-                    ui.picture = None;
-                    ui.rebuild_tree();
-                    if first_run {
-                        seed_pins(ui);
+                    ui.loading = false;
+                    ui.loaded_at = Some(Instant::now());
+                    if ui.visible && ui.loaded.is_some() {
+                        ui.pending = Some(l);
+                    } else {
+                        ui.apply_loaded(*l);
+                        changed = true;
                     }
-                    ui.refresh_lists();
-                    changed = true;
                 }
                 Done::Icon { key, pixels } => {
                     ui.pixels.insert(key, pixels);
@@ -1057,7 +1122,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
         }
         WM_HOTKEY => {
-            toggle_menu();
+            // The hotkey of a Start click that already opened the menu, arriving late.
+            let late = with_ui(|ui| ui.opened_by_click.take().is_some_and(|t| t.elapsed() < LATE_HOTKEY)).unwrap_or(false);
+            if !late {
+                toggle_menu();
+            }
+            return LRESULT(0);
+        }
+        crate::hooks::WM_START_CLICK => {
+            // The hotkey the hook pressed does not arrive while an administrator's window is in
+            // front (Windows keeps this program's keys from it): open from the click itself.
+            // SAFETY: plain call.
+            let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            if front != hwnd && system::window_is_elevated(front) {
+                toggle_menu();
+                with_ui(|ui| ui.opened_by_click = ui.visible.then(Instant::now));
+            }
             return LRESULT(0);
         }
         WM_APP_SHOW => {
@@ -1275,7 +1355,7 @@ pub fn run(options: Options) -> Result<(), String> {
     };
     // SAFETY: plain factory creation.
     let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.map_err(|e| e.message())?;
-    let (jobs, searches) = start_workers();
+    let (jobs, icons, searches) = start_workers();
     let buttons = Arc::new(Mutex::new(Vec::new()));
     let (dark, accent) = system::theme();
     let store_path = store::default_path();
@@ -1317,12 +1397,19 @@ pub fn run(options: Options) -> Result<(), String> {
         drag: None,
         bar_hot: false,
         jobs,
+        icons,
         searches,
         buttons: Arc::clone(&buttons),
+        loaded_at: None,
+        loading: false,
+        pending: None,
+        opened_by_click: None,
     };
     UI.with(|u| *u.borrow_mut() = Some(ui));
     with_ui(|ui| {
-        let _ = ui.jobs.send(Job::Load { picture_px: 48 });
+        // Read at once, so the first open shows the programs and their icons without waiting.
+        let px = (32.0 * ui.scale()).round() as u32;
+        ui.reload_if_old(px.max(32));
         ui.refresh_lists();
     });
 
@@ -1339,7 +1426,7 @@ pub fn run(options: Options) -> Result<(), String> {
             RegisterHotKey(Some(hwnd), 2, MOD_CONTROL | MOD_NOREPEAT, vk).map_err(|e| format!("Could not take over Ctrl+Esc: {}", e.message()))?;
         }
         watcher = crate::hooks::watch_start_buttons(Arc::clone(&buttons), Arc::clone(&stop));
-        _hooks = Some(crate::hooks::Hooks::start(Arc::clone(&buttons))?);
+        _hooks = Some(crate::hooks::Hooks::start(Arc::clone(&buttons), hwnd)?);
     } else {
         // Without the take-over, still place the menu by the Start button.
         let _ = wm_windows_api::shell::keep_com_loaded();
@@ -1473,4 +1560,19 @@ pub fn preview(path: &std::path::Path, o: PreviewOptions) -> Result<(), String> 
         encoder.Commit().map_err(|e| e.message())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_list_is_read_once_then_again_only_when_a_minute_old() {
+        let now = Instant::now();
+        assert!(should_reload(None, false, now), "never read");
+        assert!(!should_reload(None, true, now), "already being read");
+        assert!(!should_reload(Some(now), false, now + Duration::from_secs(5)), "opening again soon reuses it");
+        assert!(should_reload(Some(now), false, now + RELOAD_AFTER), "a minute later it is read again");
+        assert!(!should_reload(Some(now), true, now + RELOAD_AFTER * 2));
+    }
 }

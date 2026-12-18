@@ -10,6 +10,7 @@ pub const APP_TITLE: &str = "Windows Manager";
 pub mod app;
 pub mod gui;
 pub mod icons;
+mod jobs;
 pub mod model;
 mod page_apps;
 mod page_disk;

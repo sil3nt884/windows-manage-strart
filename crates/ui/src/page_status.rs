@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use wm_core::Scope;
 use wm_core::settings::{self, Level};
 
-use crate::app::{App, EngineLink};
+use crate::app::{App, EngineLink, queue_then};
 use crate::gui;
 use crate::widgets;
 use crate::model;
@@ -36,17 +36,23 @@ const LAST_FOLDER: &str = "scope.last_folder";
 impl App {
     pub(crate) fn refresh_status(&mut self) {
         self.refresh_engine_rows();
-        match settings::recent_activity(&self.startup.database, 500) {
-            Ok(entries) => {
-                let rows = entries
-                    .iter()
-                    .map(|e| vec![model::unix_ms_text(e.recorded_ms, self.utc_offset), e.category.clone(), e.level.clone(), e.message.clone()])
-                    .collect();
-                let icons = entries.iter().map(|e| crate::icons::for_level(&e.level)).collect();
-                self.status.activity.set_rows_with_icons(rows, icons);
-            }
-            Err(e) => gui::set_text(self.status.activity_label, &format!("Activity could not be read: {e}")),
-        }
+        // Read behind the queued writes, so the activity just logged is there.
+        queue_then(
+            &self.jobs.writes,
+            self.hwnd,
+            |db| db.map_err(str::to_owned).and_then(|db| settings::recent_activity(db, 500).map_err(|e| e.to_string())),
+            |app, result| match result {
+                Ok(entries) => {
+                    let rows = entries
+                        .iter()
+                        .map(|e| vec![model::unix_ms_text(e.recorded_ms, app.utc_offset), e.category.clone(), e.level.clone(), e.message.clone()])
+                        .collect();
+                    let icons = entries.iter().map(|e| crate::icons::for_level(&e.level)).collect();
+                    app.status.activity.set_rows_with_icons(rows, icons);
+                }
+                Err(e) => gui::set_text(app.status.activity_label, &format!("Activity could not be read: {e}")),
+            },
+        );
     }
 
     pub(crate) fn refresh_engine_rows(&mut self) {
@@ -62,12 +68,37 @@ impl App {
         for (k, v) in self.engine_lines() {
             rows.push(vec![format!("Index {k}"), v]);
         }
-        if let (Ok(counts), Ok(volumes)) = (IndexCounts::read(&self.startup.database), wm_indexer::status::volume_statuses(&self.startup.database)) {
-            for r in status_rows(&self.startup, &counts, &volumes) {
-                rows.push(vec![r.item, r.value]);
-            }
-        }
+        rows.extend(self.background.counts.iter().map(|(a, b)| vec![a.clone(), b.clone()]));
         self.status.table.update_rows(rows);
+        self.measure_counts();
+    }
+
+    /// Counts the index in the background, at most every five seconds: on a whole computer
+    /// that reads millions of rows, which the window must never wait for.
+    fn measure_counts(&mut self) {
+        let b = &self.background;
+        if b.counting || b.counted.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        self.background.counting = true;
+        queue_then(
+            &self.jobs.reads,
+            self.hwnd,
+            |db| -> Result<_, String> {
+                let db = db.map_err(str::to_owned)?;
+                Ok((IndexCounts::read(db).map_err(|e| e.to_string())?, wm_indexer::status::volume_statuses(db).map_err(|e| e.to_string())?))
+            },
+            |app, result| {
+                app.background.counting = false;
+                app.background.counted = Some(std::time::Instant::now());
+                if let Ok((counts, volumes)) = result {
+                    app.background.counts = status_rows(&app.startup, &counts, &volumes).into_iter().map(|r| (r.item, r.value)).collect();
+                    if app.page == crate::app::PAGE_STATUS {
+                        app.refresh_engine_rows();
+                    }
+                }
+            },
+        );
     }
 
     pub(crate) fn change_scope(&mut self) {
@@ -116,17 +147,27 @@ impl App {
     /// Puts a new scope in force: saved in the index and the settings file, and indexing,
     /// applications and the disk view restarted for it.
     pub(crate) fn apply_scope(&mut self, scope: Scope, why: &str) {
-        if let Err(e) = settings::save_scope(&mut self.startup.database, &scope) {
-            gui::error(self.hwnd, &format!("The scope could not be saved: {e}"));
-            widgets::set_selected(self.isolation, self.scope.is_isolated());
-            return;
-        }
         // The folder isolated to last (the new one, or the one being left) is offered again
         // when isolation is turned back on, and stays in the settings file.
         let last = scope.folder_path().or(self.scope.folder_path()).map(|f| f.display().to_string());
-        if let Some(f) = &last {
-            let _ = settings::set(&self.startup.database, LAST_FOLDER, f);
-        }
+        let (saved, remembered) = (scope.clone(), last.clone());
+        queue_then(
+            &self.jobs.writes,
+            self.hwnd,
+            move |db| -> Result<(), String> {
+                let db = db.map_err(str::to_owned)?;
+                settings::save_scope(db, &saved).map_err(|e| e.to_string())?;
+                if let Some(f) = &remembered {
+                    let _ = settings::set(db, LAST_FOLDER, f);
+                }
+                Ok(())
+            },
+            |app, result| {
+                if let Err(e) = result {
+                    gui::error(app.hwnd, &format!("The scope could not be saved: {e}\n\nIt applies until Windows Manager closes."));
+                }
+            },
+        );
         self.log(Level::Info, "scope", &format!("{why}. {}", scope.describe()));
         let mut changes = wm_core::config::scope_changes(&scope);
         if let Some(f) = last
@@ -138,15 +179,12 @@ impl App {
         self.write_config(&changes);
         self.scope = scope;
         match std::mem::replace(&mut self.engine, EngineLink::Stopped("restarting".into())) {
-            EngineLink::Embedded(e) => {
-                e.stop();
-                self.start_engine();
-            }
+            EngineLink::Embedded(e) => self.start_engine(Some(e)),
             EngineLink::Service => {
                 self.engine = EngineLink::Service;
                 gui::info(self.hwnd, "The Windows Manager service reads the scope when it starts. Restart the service to apply the new scope to indexing.");
             }
-            EngineLink::Stopped(_) => self.start_engine(),
+            EngineLink::Stopped(_) => self.start_engine(None),
         }
         self.disk.root = match &self.scope {
             Scope::Folder(f) => f.folder.clone(),
@@ -155,6 +193,8 @@ impl App {
         self.disk.tree = None;
         self.disk.sorted = None;
         self.disk.kind = None;
+        self.disk.summary = None;
+        self.disk.hidden.clear();
         self.storage.requested = false;
         self.disk_show_root();
         self.disk_render();

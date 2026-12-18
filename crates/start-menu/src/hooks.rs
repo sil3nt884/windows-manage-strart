@@ -10,8 +10,15 @@
 //! extra key also tells Windows the Windows key was part of a combination, so its own Start
 //! menu stays closed.
 //!
-//! Windows does not pass input to a hook while an administrator's window is in front; the
-//! normal Start menu opens then.
+//! Windows does not pass keys to a hook while an administrator's window is in front (the
+//! Windows key then opens the normal Start menu), and keys this program sends do not reach such a
+//! window either. A click on the Start button still reaches the mouse hook, so the hook also
+//! tells the menu window about it directly ([`WM_START_CLICK`]); the menu then opens without the
+//! hotkey.
+//!
+//! Every mouse movement on the computer waits for the mouse hook, so its thread runs at the
+//! highest priority: a busy computer (an index being built, for example) must not make the
+//! pointer lag.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +49,13 @@ struct Context {
     tracker: Tracker,
     swallow_up: bool,
     buttons: Arc<Mutex<Vec<RECT>>>,
+    /// The menu window, told about clicks on the Start button.
+    window: isize,
 }
+
+/// Posted to the menu window when the Start button is clicked (the hotkey may not arrive when an
+/// administrator's window is in front).
+pub const WM_START_CLICK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
@@ -132,6 +145,10 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         if hit {
                             c.swallow_up = true;
                             press_mask();
+                            // SAFETY: posting to this program's own window.
+                            let _ = unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(c.window as *mut _)), WM_START_CLICK, WPARAM(0), LPARAM(0))
+                            };
                         }
                         hit
                     }
@@ -178,12 +195,19 @@ pub struct Hooks {
 impl Hooks {
     /// `buttons`: where the Start buttons are on screen (see [`watch_start_buttons`]); empty
     /// leaves the Start button to Windows.
-    pub fn start(buttons: Arc<Mutex<Vec<RECT>>>) -> Result<Self, String> {
+    pub fn start(buttons: Arc<Mutex<Vec<RECT>>>, window: HWND) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let window = window.0 as isize;
         let thread = std::thread::Builder::new()
             .name("wm-start-hooks".into())
             .spawn(move || {
-                CONTEXT.with(|c| *c.borrow_mut() = Some(Context { tracker: Tracker::default(), swallow_up: false, buttons }));
+                // The whole computer's mouse and keyboard wait for these hooks.
+                // SAFETY: plain calls on this thread.
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                }
+                CONTEXT.with(|c| *c.borrow_mut() = Some(Context { tracker: Tracker::default(), swallow_up: false, buttons, window }));
                 let mut hooks = install();
                 let ok = hooks.0.is_some();
                 // SAFETY: plain call; the id identifies this thread for PostThreadMessageW.

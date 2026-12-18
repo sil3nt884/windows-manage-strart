@@ -205,8 +205,18 @@ settings, Windows 10, screen readers.
   contents or whether a program still uses it. "Safe to delete" covers temporary and cache folders,
   crash dumps and build caches. A program that keeps important data in a folder called `cache` or
   `temp` would be advised wrongly. Everything below the system Temp folder counts as temporary, so
-  analysing a folder inside `%TEMP%` labels all of it safe. Cleanup is always reviewed and goes to
-  quarantine, where it can be restored.
+  analysing a folder inside `%TEMP%` labels all of it safe. "Delete now" asks once and goes to
+  quarantine, where it can be restored; "Review cleanup…" reviews item by item.
+* Disk deletions run as Advanced-mode removal jobs, so a file in use can be scheduled for
+  deletion at restart. That is not restorable. The plan holds only the files and folders picked,
+  so the mode changes nothing else.
+* After a deletion the deleted rows leave the Disk lists, but the treemap and the sizes stay as
+  measured until Analyse runs again.
+* The Storage page's saved summary is kept in the index's settings table (one value per folder),
+  not in a table of its own, so the running service, built for the same schema, keeps working. It
+  shows what was measured then; files changed since are counted after Refresh.
+* Closing the window while a deletion or uninstall runs lets it finish in the background (the
+  process ends afterwards); operations still queued are dropped.
 * The Storage page uses the mouse only: its rows cannot be reached with the keyboard yet. The Disk
   page offers the same lists with full keyboard access.
 * The Storage page's "Not measured" row is the drive's used space minus what the index measured.

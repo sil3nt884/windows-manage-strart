@@ -67,7 +67,10 @@ The window title, the side pane and the Status page show the scope.
    **Disk**: Analyse, click treemap tiles (double-click to go in), use the view list (where to free
    space, by kind, largest files, empty folders, duplicates…). In "By kind", double-click a kind to
    see its files; Up goes back. "Review cleanup…" builds a removal plan; nothing is removed
-   until you confirm on the Removal page.
+   until you confirm on the Removal page. "Delete now" (Delete key) moves the selected rows to
+   quarantine after one confirmation; restore them from Removal › History. "Delete at
+   restart…" (Shift+Delete) is for files in use and cannot be undone. Close and reopen Windows
+   Manager: Storage shows the last measurement at once ("Measured …").
 3. **Applications**: launch something; filter; for a portable program inside the folder, "Review
    leftovers" or "Manual removal" shows the plan with evidence and confidence. With isolation off,
    select several applications (Shift or Ctrl+click) and press Uninstall: one question lists them

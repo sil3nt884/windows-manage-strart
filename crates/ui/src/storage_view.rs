@@ -60,6 +60,105 @@ impl Target {
     }
 }
 
+/// What the page shows of a measurement. Small enough to keep in the index, so the page can
+/// open with the last measurement instead of measuring again.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Summary {
+    /// When it was measured (Unix milliseconds).
+    pub measured_ms: i64,
+    pub size: u64,
+    pub allocated: u64,
+    pub files: u64,
+    /// Bytes per [`Advice`], in its order.
+    pub by_advice: [u64; 4],
+    /// Bytes per kind, for the kinds that have any.
+    pub kinds: Vec<(Kind, u64)>,
+}
+
+/// A kind's name in the saved summary; never changes once released.
+fn kind_key(k: Kind) -> &'static str {
+    match k {
+        Kind::Documents => "documents",
+        Kind::Pictures => "pictures",
+        Kind::Videos => "videos",
+        Kind::Music => "music",
+        Kind::Archives => "archives",
+        Kind::Installers => "installers",
+        Kind::DiskImages => "disk-images",
+        Kind::Temporary => "temporary",
+        Kind::Build => "build",
+        Kind::Programs => "programs",
+        Kind::System => "system",
+        Kind::Other => "other",
+    }
+}
+
+impl Summary {
+    pub fn of(tree: &Tree, sorted: &Sorted, measured_ms: i64) -> Self {
+        let root = tree.root();
+        Self {
+            measured_ms,
+            size: root.size,
+            allocated: root.allocated,
+            files: root.files,
+            by_advice: sorted.by_advice(tree),
+            kinds: sorted.kinds(tree).into_iter().filter(|k| k.bytes > 0).map(|k| (k.kind, k.bytes)).collect(),
+        }
+    }
+
+    /// One line per value: `name<TAB>number…`, after a version line.
+    pub fn encode(&self) -> String {
+        let mut out = format!("summary 1\nmeasured\t{}\nsize\t{}\nallocated\t{}\nfiles\t{}\nadvice", self.measured_ms, self.size, self.allocated, self.files);
+        for b in self.by_advice {
+            out += &format!("\t{b}");
+        }
+        for (k, b) in &self.kinds {
+            out += &format!("\nkind\t{}\t{b}", kind_key(*k));
+        }
+        out
+    }
+
+    /// `None` for anything but a summary this version wrote; kinds it does not know are left out.
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != "summary 1" {
+            return None;
+        }
+        let mut s = Summary::default();
+        let (mut measured, mut size, mut allocated, mut files, mut advice) = (false, false, false, false, false);
+        for line in lines {
+            let mut f = line.split('\t');
+            let name = f.next()?;
+            let numbers: Vec<&str> = f.collect();
+            let n = |i: usize| numbers.get(i).and_then(|v| v.parse::<u64>().ok());
+            match name {
+                "measured" => {
+                    s.measured_ms = numbers.first()?.parse().ok()?;
+                    measured = true;
+                }
+                "size" => (s.size, size) = (n(0)?, true),
+                "allocated" => (s.allocated, allocated) = (n(0)?, true),
+                "files" => (s.files, files) = (n(0)?, true),
+                "advice" => {
+                    for (i, b) in s.by_advice.iter_mut().enumerate() {
+                        *b = n(i)?;
+                    }
+                    advice = true;
+                }
+                "kind" => {
+                    let key = *numbers.first()?;
+                    let bytes = numbers.get(1)?.parse().ok()?;
+                    if let Some(&k) = KINDS.iter().find(|&&k| kind_key(k) == key) {
+                        s.kinds.push((k, bytes));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (measured && size && allocated && files && advice).then_some(s)
+    }
+}
+
 /// One row: a category with its bar, or a storage-management shortcut with a note.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -125,10 +224,10 @@ fn ratio(part: u64, whole: u64) -> f32 {
 
 /// Builds the page. `root_is_drive` says the analysed folder is the drive's root, so the drive's
 /// used space can be compared with what the index measured.
-pub fn build(drive: Option<&Drive>, root: &Path, root_is_drive: bool, data: Option<(&Tree, &Sorted)>, status: Option<&str>) -> Model {
+pub fn build(drive: Option<&Drive>, root: &Path, root_is_drive: bool, data: Option<&Summary>, status: Option<&str>) -> Model {
     let mut m = Model { status: status.map(str::to_owned), ..Model::default() };
     let folder_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
-    let measured = data.map(|(t, _)| t.root().allocated);
+    let measured = data.map(|s| s.allocated);
     match (drive, root_is_drive) {
         (Some(d), true) => {
             let used = d.total.saturating_sub(d.free);
@@ -148,31 +247,31 @@ pub fn build(drive: Option<&Drive>, root: &Path, root_is_drive: bool, data: Opti
             m.used_text = measured.map_or_else(String::new, |b| format!("{} in this folder", human(b)));
         }
     }
-    let Some((tree, sorted)) = data else {
+    let Some(summary) = data else {
         return m;
     };
     // Bars compare with the drive's size when the whole drive is shown, else with the folder.
     let scale = match (drive, root_is_drive) {
         (Some(d), true) => d.total,
-        _ => tree.root().size,
+        _ => summary.size,
     };
-    let mut rows: Vec<(u64, Item)> = sorted
-        .kinds(tree)
-        .into_iter()
-        .map(|k| {
+    let mut rows: Vec<(u64, Item)> = summary
+        .kinds
+        .iter()
+        .map(|&(kind, bytes)| {
             let item = Item {
-                glyph: glyph_for(k.kind),
-                label: k.kind.label().to_owned(),
-                detail: human(k.bytes),
+                glyph: glyph_for(kind),
+                label: kind.label().to_owned(),
+                detail: human(bytes),
                 note: String::new(),
-                fraction: Some(ratio(k.bytes, scale)),
-                target: Some(Target::Kind(k.kind)),
+                fraction: Some(ratio(bytes, scale)),
+                target: Some(Target::Kind(kind)),
             };
-            (k.bytes, item)
+            (bytes, item)
         })
         .collect();
     if let (Some(d), true) = (drive, root_is_drive) {
-        let unmeasured = d.total.saturating_sub(d.free).saturating_sub(tree.root().allocated);
+        let unmeasured = d.total.saturating_sub(d.free).saturating_sub(summary.allocated);
         // Below 1% of the drive it is rounding and timing, not a finding.
         if unmeasured > d.total / 100 {
             rows.push((
@@ -190,7 +289,7 @@ pub fn build(drive: Option<&Drive>, root: &Path, root_is_drive: bool, data: Opti
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     m.categories = rows.into_iter().map(|(_, i)| i).collect();
-    let advice = sorted.by_advice(tree);
+    let advice = summary.by_advice;
     let (safe, probably) = (advice[Advice::Safe as usize], advice[Advice::Probably as usize]);
     m.management = vec![
         Item {
@@ -718,7 +817,7 @@ mod tests {
         let t = sample();
         let s = Sorted::new(&t);
         let drive = Drive { name: "Local Disk (C:)".into(), total: 1000 * GB, free: 800 * GB };
-        let m = build(Some(&drive), &t.root_path, true, Some((&t, &s)), None);
+        let m = build(Some(&drive), &t.root_path, true, Some(&Summary::of(&t, &s, 0)), None);
         assert_eq!(m.heading, "Local Disk (C:) – 1000.0 GB");
         assert!((m.used_fraction - 0.2).abs() < 1e-6);
         assert_eq!((m.used_text.as_str(), m.free_text.as_str()), ("200.0 GB used", "800.0 GB free"));
@@ -740,7 +839,7 @@ mod tests {
         let t = tree(r"D:\Work", &[(r"a.mp4", 30 * GB), (r"b.jpg", 10 * GB)]);
         let s = Sorted::new(&t);
         let drive = Drive { name: "Data (D:)".into(), total: 400 * GB, free: 100 * GB };
-        let m = build(Some(&drive), &t.root_path, false, Some((&t, &s)), None);
+        let m = build(Some(&drive), &t.root_path, false, Some(&Summary::of(&t, &s, 0)), None);
         assert_eq!(m.heading, "Work");
         assert!((m.used_fraction - 0.1).abs() < 1e-6);
         assert_eq!(m.used_text, "40.0 GB in this folder");
@@ -765,7 +864,7 @@ mod tests {
         let t = sample();
         let s = Sorted::new(&t);
         let drive = Drive { name: "C".into(), total: 1000 * GB, free: 800 * GB };
-        let m = build(Some(&drive), &t.root_path, true, Some((&t, &s)), None);
+        let m = build(Some(&drive), &t.root_path, true, Some(&Summary::of(&t, &s, 0)), None);
         assert!(m.categories.len() > FIRST_CATEGORIES);
         let count = |all| layout(&m, 800.0, all).0.iter().filter(|(p, _)| matches!(p, Part::Category(_))).count();
         assert_eq!(count(false), FIRST_CATEGORIES);
@@ -782,7 +881,7 @@ mod tests {
     fn clicks_find_rows_and_skip_gaps_and_headings() {
         let t = sample();
         let s = Sorted::new(&t);
-        let m = build(None, &t.root_path, false, Some((&t, &s)), None);
+        let m = build(None, &t.root_path, false, Some(&Summary::of(&t, &s, 0)), None);
         let (parts, _) = layout(&m, 600.0, false);
         let at = |part: Part| parts.iter().find(|(p, _)| *p == part).unwrap().1;
         let first = at(Part::Category(0));
@@ -793,6 +892,37 @@ mod tests {
         let m0 = at(Part::Management(2));
         assert_eq!(hit(&parts, 599.0, m0.t + 30.0), Some(Part::Management(2)));
         assert_eq!(hit(&parts, 600.0, m0.t + 30.0), None, "right edge is outside");
+    }
+
+    #[test]
+    fn a_saved_summary_reads_back_and_builds_the_same_page() {
+        let t = sample();
+        let s = Sorted::new(&t);
+        let summary = Summary::of(&t, &s, 1_766_000_000_000);
+        assert_eq!(summary.files, 8);
+        assert!(summary.kinds.iter().all(|(_, b)| *b > 0));
+        let back = Summary::decode(&summary.encode()).unwrap();
+        assert_eq!(back, summary);
+        let drive = Drive { name: "C".into(), total: 1000 * GB, free: 800 * GB };
+        assert_eq!(build(Some(&drive), &t.root_path, true, Some(&back), None), build(Some(&drive), &t.root_path, true, Some(&summary), None));
+    }
+
+    #[test]
+    fn anything_but_a_whole_summary_is_not_read() {
+        assert_eq!(Summary::decode(""), None);
+        assert_eq!(Summary::decode("summary 2\nmeasured\t1"), None);
+        assert_eq!(Summary::decode("summary 1\nmeasured\t1\nsize\t2"), None, "missing values");
+        assert_eq!(Summary::decode("summary 1\nmeasured\t1\nsize\tx\nallocated\t1\nfiles\t1\nadvice\t1\t2\t3\t4"), None);
+        let newer = "summary 1\nmeasured\t5\nsize\t10\nallocated\t12\nfiles\t3\nadvice\t1\t2\t3\t4\nkind\tholograms\t7\nkind\tvideos\t9\nextra\t1";
+        let s = Summary::decode(newer).unwrap();
+        assert_eq!(s.kinds, vec![(Kind::Videos, 9)], "an unknown kind is left out");
+        assert_eq!((s.measured_ms, s.size, s.allocated, s.files, s.by_advice), (5, 10, 12, 3, [1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn every_kind_has_its_own_saved_name() {
+        let keys: std::collections::HashSet<&str> = KINDS.iter().map(|&k| kind_key(k)).collect();
+        assert_eq!(keys.len(), KINDS.len());
     }
 
     #[test]

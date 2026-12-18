@@ -7,7 +7,7 @@ use wm_core::Scope;
 use wm_core::settings::Level;
 use wm_removal::model::{Mode, Strategy};
 
-use crate::app::{App, Done, spawn};
+use crate::app::{App, Done, queue_then, spawn};
 use crate::gui;
 use crate::widgets;
 use crate::model;
@@ -34,20 +34,25 @@ impl App {
     /// Reloads the library; with `rescan`, reads the computer's applications again first.
     pub(crate) fn refresh_apps(&mut self, rescan: bool) {
         let include_hidden = gui::is_checked(self.apps.hidden);
-        let (index, scope) = (self.index_path(), self.scope.clone());
+        let scope = self.scope.clone();
         gui::set_text(self.apps.status, if rescan { "Reading installed applications…" } else { "Loading…" });
-        spawn(self.hwnd, move || {
-            type Loaded = (Vec<wm_apps::inventory::LibraryEntry>, Vec<i32>, Vec<String>);
-            let result = (|| -> Result<Loaded, String> {
-                let mut db = wm_database::Database::open(&index).map_err(|e| e.to_string())?;
-                let problems = if rescan { wm_apps::refresh(&mut db, &scope)?.problems } else { Vec::new() };
+        // Reading the computer's applications writes the inventory: it waits its turn with the
+        // other changes. Only showing the library again is a read.
+        let queue = if rescan { &self.jobs.work } else { &self.jobs.reads };
+        type Loaded = (Vec<wm_apps::inventory::LibraryEntry>, Vec<i32>, Vec<String>);
+        queue_then(
+            queue,
+            self.hwnd,
+            move |db| -> Result<Loaded, String> {
+                let db = db.map_err(str::to_owned)?;
+                let problems = if rescan { wm_apps::refresh(db, &scope)?.problems } else { Vec::new() };
                 let lib = wm_apps::inventory::library(db.connection(), include_hidden).map_err(|e| e.to_string())?;
                 // Icon lookups read program files and the shell: done here, off the window's thread.
                 let _com = wm_windows_api::shell::ComApartment::initialise();
                 let icons = lib.iter().map(app_icon).collect();
                 Ok((lib, icons, problems))
-            })();
-            Box::new(move |app: &mut App| match result {
+            },
+            |app, result| match result {
                 Ok((lib, icons, problems)) => {
                     app.apps.all = lib;
                     app.apps.icons = icons;
@@ -57,8 +62,8 @@ impl App {
                     }
                 }
                 Err(e) => gui::set_text(app.apps.status, &format!("The application list could not be read: {e}")),
-            }) as Done
-        });
+            },
+        );
     }
 
     pub(crate) fn apps_filter(&mut self) {
@@ -192,10 +197,15 @@ impl App {
     pub(crate) fn app_favourite(&mut self) {
         let Some(i) = self.selected_app() else { return };
         let (id, fav) = (self.apps.all[i].id, !self.apps.all[i].is_favourite);
-        match wm_apps::inventory::set_favourite(&mut self.startup.database, id, fav) {
-            Ok(()) => self.refresh_apps(false),
-            Err(e) => gui::error(self.hwnd, &e.to_string()),
-        }
+        queue_then(
+            &self.jobs.writes,
+            self.hwnd,
+            move |db| db.map_err(str::to_owned).and_then(|db| wm_apps::inventory::set_favourite(db, id, fav).map_err(|e| e.to_string())),
+            |app, result| match result {
+                Ok(()) => app.refresh_apps(false),
+                Err(e) => gui::error(app.hwnd, &e),
+            },
+        );
     }
 
     fn identity_of(&self, id: i64) -> Option<(String, bool)> {
@@ -256,12 +266,16 @@ impl App {
             gui::set_text(*b, "Stop after this one");
             widgets::set_glyph(*b, Some(crate::app::glyph::STOP));
         }
-        let (index, scope, target) = (self.index_path(), self.scope.clone(), self.hwnd.0 as isize);
+        let (scope, target) = (self.scope.clone(), self.hwnd.0 as isize);
         self.log(Level::Info, "removal", &format!("Uninstalling {} applications one after another.", requests.len()));
-        spawn(self.hwnd, move || {
-            let (results, not_started) = match wm_database::Database::open(&index) {
-                Err(e) => (vec![("All".to_owned(), Err(e.to_string()))], Vec::new()),
-                Ok(mut db) => model::run_queue(
+        let ahead = self.jobs.work.waiting();
+        if ahead > 0 {
+            gui::set_text(self.apps.status, &format!("Waiting for {ahead} earlier operation{} to finish…", if ahead == 1 { "" } else { "s" }));
+        }
+        queue_then(&self.jobs.work, self.hwnd, move |db| {
+            match db {
+                Err(e) => (vec![("All".to_owned(), Err(e.to_owned()))], Vec::new()),
+                Ok(db) => model::run_queue(
                     &requests,
                     |r| r.application_name.clone(),
                     &stop,
@@ -269,10 +283,10 @@ impl App {
                         let line = format!("Uninstalling {n} of {total}: {name}…");
                         crate::app::post(target, Box::new(move |app: &mut App| gui::set_text(app.apps.status, &line)) as Done);
                     },
-                    |request| wm_removal::official::run(&mut db, &scope, request, false).map(|(_, outcome)| outcome.describe()),
+                    |request| wm_removal::official::run(db, &scope, request, false).map(|(_, outcome)| outcome.describe()),
                 ),
-            };
-            Box::new(move |app: &mut App| {
+            }
+        }, |app, (results, not_started)| {
                 for (name, r) in &results {
                     match r {
                         Ok(m) => app.log(Level::Info, "removal", &format!("{name}: {m}")),
@@ -288,7 +302,6 @@ impl App {
                 gui::info(app.hwnd, &model::uninstall_report(&results, &not_started));
                 app.refresh_apps(true);
                 app.refresh_history();
-            }) as Done
         });
     }
 
@@ -313,11 +326,13 @@ impl App {
             return;
         }
         let request = wm_removal::official::Request { application_id: e.id, application_name: e.name.clone(), identity_key, scope_is_user, uninstall: u };
-        let (index, scope) = (self.index_path(), self.scope.clone());
+        let scope = self.scope.clone();
         gui::set_text(self.apps.status, &format!("Uninstalling {}…", e.name));
-        spawn(self.hwnd, move || {
-            let result = wm_database::Database::open(&index).map_err(|e| e.to_string()).and_then(|mut db| wm_removal::official::run(&mut db, &scope, &request, false));
-            Box::new(move |app: &mut App| {
+        queue_then(
+            &self.jobs.work,
+            self.hwnd,
+            move |db| (db.map_err(str::to_owned).and_then(|db| wm_removal::official::run(db, &scope, &request, false)), request),
+            |app, (result, request)| {
                 match result {
                     Ok((_, outcome)) => {
                         app.log(Level::Info, "removal", &format!("{}: {}", request.application_name, outcome.describe()));
@@ -327,8 +342,8 @@ impl App {
                 }
                 app.refresh_apps(true);
                 app.refresh_history();
-            }) as Done
-        });
+            },
+        );
     }
 
     /// Plans leftover review (Standard) or manual removal (Advanced) for the selected application.

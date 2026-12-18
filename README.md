@@ -55,7 +55,9 @@ The **Storage** page shows the drive's used and free space, then what the space 
 first, each with a bar. The first five kinds show until you click "Show more categories". On a whole
 drive, space the index cannot see (protected system folders, files not indexed yet) is shown as
 "Not measured". Click a kind to see its files on the Disk page. Cleanup recommendations, Largest
-files and Duplicate files open the matching Disk views. Refresh measures again.
+files and Duplicate files open the matching Disk views. Each measurement's summary is kept in the
+index, so the page opens at once with the last one ("Measured …") and measures again only on
+Refresh, or when a row needs the full measurement for its Disk list.
 
 On the Disk page, **Where to free space** lists what can usually go: temporary and cache folders,
 crash dumps, build caches, setup files and disk images in Downloads, logs. They are labelled
@@ -63,9 +65,24 @@ crash dumps, build caches, setup files and disk images in Downloads, logs. They 
 pictures, videos, music, archives, installers, disk images, temporary files, code and build
 output, programs and app data, Windows files and other files. Double-click a kind to list its
 files, largest first, each with advice. Where a file lives counts first: Windows, program folders
-and application settings are always *Keep*, and your own files are always *Check first*. Nothing
-is deleted from these lists: "Review cleanup…" builds a plan that moves files to quarantine,
-where they can be restored.
+and application settings are always *Keep*, and your own files are always *Check first*. To delete
+from these lists, select rows and choose:
+
+* **Delete now** (or the Delete key): one confirmation, then the rows leave the list at once and
+  the files move to quarantine, where Removal › History restores them. Files that are in use are
+  offered for deletion at the next restart.
+* **Delete at restart…** (or Shift+Delete): Windows deletes them when it next restarts, for files
+  that are in use now. This cannot be undone; they do not go to quarantine.
+* **Review cleanup…**: builds a removal plan to review item by item first.
+
+The last copy in a group of duplicates is always kept. Sizes on the page are measured again by
+Analyse.
+
+The window never waits for the database or for deletion. Writes (activity, settings, favourites),
+slow reads (index counts, the service's status) and operations (deleting, restoring,
+uninstalling, reading the installed applications) each go through a queue with its own thread
+and connection, one at a time in the order they were asked for. When the window closes, the
+operation running finishes, queued operations are dropped and queued writes are made.
 
 Indexing runs inside the application while it is open. To keep the index current all the time,
 install the service: run `windows-manager-start.exe --install-service` (Windows asks for

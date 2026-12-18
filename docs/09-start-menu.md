@@ -42,7 +42,19 @@ atomically). The first start pins File Explorer and Settings.
 * **Start button**: a low-level mouse hook swallows clicks inside the taskbars' Start buttons,
   found through UI Automation (`StartButton` in `Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) and
   re-read every 3 seconds, so moving or re-aligning the taskbar is followed.
-* Windows removes hooks that answer slowly; they are installed again every 30 seconds.
+* While a program running as administrator (Windows Manager itself, for example) is the active
+  window, Windows keeps this program's keys from reaching it, so the hotkey never arrives. The
+  mouse hook therefore also posts the click to the menu window; when the active window is
+  elevated, the menu opens from that message. It cannot take the keyboard from an elevated
+  window: click in the menu before typing.
+* Windows removes hooks that answer slowly; they are installed again every 30 seconds. The
+  hook thread runs at the highest thread priority, because every mouse movement and key press on
+  the computer waits for it: a busy computer must not make the pointer lag.
+* Speed: the program list (about half a second to read through the shell) is read when the
+  program starts and again on opening only when it is more than a minute old. A list read while
+  the menu is open is applied when it closes, so nothing moves under the pointer. Icons load on a
+  thread of their own, and those the menu shows first are loaded before it is opened.
+  `cargo run --release -p wm-start --example load_timing` times each part.
 * Starting the program again while it runs opens the menu (single instance per session).
 * The menu opens above the Start button of the screen the pointer is on, left-aligned or
   centred like that taskbar, and closes when another window becomes active.
@@ -103,7 +115,9 @@ things to try in the test run.
   program is closed or stops, Windows' menu is back. Win+X, Win+S, the Start button's right-click
   menu and touch-screen swipes stay Windows'.
 * A full-screen game or an elevated window in front: low-level hooks do not see input sent to
-  elevated windows, so there the Windows key opens Windows' Start menu.
+  elevated windows, so there the Windows key opens Windows' Start menu. The Start button opens
+  this menu, but typing needs a click in the menu first. Only a signed program with UI Access,
+  installed under Program Files, could do better; this one is not.
 * Live tiles, widgets, Windows' web search, Jump Lists in the menu and the Start button's own
   animation are not reproduced. Recent items lists the Recent folder.
 * With a remote-desktop or tablet session, and on Windows 10, the Start button is found through

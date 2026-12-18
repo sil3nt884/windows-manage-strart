@@ -435,6 +435,20 @@ pub fn elevated() -> bool {
     wm_windows_api::token::Token::current_process().and_then(|t| t.is_elevated()).unwrap_or(true)
 }
 
+/// Whether `window` belongs to a program running as administrator. Keys this program sends do
+/// not reach such a window, and the menu cannot take the keyboard from it. A program whose
+/// token may not be read is taken to be one (only higher-integrity programs refuse that).
+pub fn window_is_elevated(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    // SAFETY: plain query; `pid` lives for the call.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    wm_windows_api::token::Token::of_process(pid).map_or(true, |t| t.is_elevated().unwrap_or(false))
+}
+
 /// Windows' light/dark choice for apps, and the accent colour (r, g, b).
 pub fn theme() -> (bool, (u8, u8, u8)) {
     let dword = |path: &str, name: &str| {
@@ -550,6 +564,16 @@ impl WindowHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_window_and_this_programs_own_windows_are_not_administrators() {
+        assert!(!window_is_elevated(HWND::default()));
+        // The console or desktop window of a test run is not elevated in a normal test run;
+        // either way the answer must come back at once without failing.
+        // SAFETY: plain query.
+        let desktop = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        let _ = window_is_elevated(desktop);
+    }
 
     #[test]
     fn the_manager_is_found_only_beside_this_program() {

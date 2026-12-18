@@ -1,5 +1,6 @@
 //! Disk page: treemap and lists measured from the index, duplicates, and reviewed cleanup.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -7,10 +8,13 @@ use std::sync::atomic::AtomicBool;
 use wm_core::Scope;
 use wm_disk::sort::{ADVICE, Advice, Sorted};
 use wm_disk::{Tree, category, duplicates, human};
-use wm_removal::model::{Confidence, Mode, Plan, PlanItem, Strategy, TargetKind};
+use wm_core::settings::Level;
+use wm_core::{PathGuard, RegistryGuard};
+use wm_removal::execute::{Executor, ItemOutcome, Problem, Report, save_plan};
+use wm_removal::model::{Action, Confidence, Mode, Plan, PlanItem, Strategy, TargetKind};
 use wm_removal::planner::within;
 
-use crate::app::{App, DiskRow, Done, spawn};
+use crate::app::{App, DiskRow, Done, queue_then, spawn};
 use crate::gui;
 use crate::model;
 use crate::treemap_view::{self, Tile};
@@ -29,6 +33,51 @@ pub(crate) const VIEW_DUPLICATES: usize = 9;
 /// "Safe 1.2 GB · Check 300 MB", leaving out advice with nothing in it.
 fn advice_split(by_advice: &[u64; 4]) -> String {
     ADVICE.iter().filter(|a| by_advice[**a as usize] > 0).map(|a| format!("{} {}", a.label(), human(by_advice[*a as usize]))).collect::<Vec<_>>().join(" · ")
+}
+
+/// Whether `path`, or a folder it is in, was deleted from the lists.
+pub(crate) fn is_hidden(path: &Path, hidden: &HashSet<PathBuf>) -> bool {
+    !hidden.is_empty() && path.ancestors().any(|a| hidden.contains(a))
+}
+
+/// What a deletion from the Disk page did.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Deleted {
+    /// Deleted, or set to be deleted at restart: they stay out of the lists.
+    pub gone: Vec<PathBuf>,
+    /// Still there: they come back into the lists.
+    pub kept: Vec<PathBuf>,
+    /// Not deleted now, for a reason a deletion at restart can get past (in use, access
+    /// denied): their removal item ids and targets.
+    pub retry: Vec<(i64, String)>,
+    /// One line for the page's status.
+    pub line: String,
+}
+
+pub(crate) fn summarise(items: &[ItemOutcome], at_restart: bool, size_of: impl Fn(&str) -> u64) -> Deleted {
+    let ok = |i: &ItemOutcome| if at_restart { i.problem.is_none() } else { i.done };
+    let gone: Vec<PathBuf> = items.iter().filter(|i| ok(i)).map(|i| PathBuf::from(&i.target)).collect();
+    let kept: Vec<PathBuf> = items.iter().filter(|i| !ok(i)).map(|i| PathBuf::from(&i.target)).collect();
+    let retry = if at_restart {
+        Vec::new()
+    } else {
+        items
+            .iter()
+            .filter(|i| !i.done && matches!(i.problem, Some(Problem::InUse { .. } | Problem::AccessDenied | Problem::Other(_))))
+            .map(|i| (i.item_id, i.target.clone()))
+            .collect()
+    };
+    let bytes: u64 = items.iter().filter(|i| ok(i)).map(|i| size_of(&i.target)).sum();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let mut line = if at_restart {
+        format!("{} item{} ({}) will be deleted when Windows restarts.", gone.len(), plural(gone.len()), human(bytes))
+    } else {
+        format!("Deleted {} of {} item{} ({}). They are in quarantine: Removal › History restores them.", gone.len(), items.len(), plural(items.len()), human(bytes))
+    };
+    if !kept.is_empty() {
+        line += &format!(" {} could not be deleted.", kept.len());
+    }
+    Deleted { gone, kept, retry, line }
 }
 
 fn share(part: u64, whole: u64) -> String {
@@ -66,6 +115,8 @@ impl App {
         self.disk.tree = None;
         self.disk.sorted = None;
         self.disk.kind = None;
+        self.disk.summary = None;
+        self.disk.hidden.clear();
         self.disk_show_root();
         self.disk_analyse();
         self.storage_refresh();
@@ -78,11 +129,15 @@ impl App {
             let started = std::time::Instant::now();
             let result = wm_database::Database::open_read_only(&index).map_err(|e| e.to_string()).and_then(|db| Tree::load(db.connection(), &root)).map(|tree| {
                 let sorted = Sorted::new(&tree);
-                (tree, sorted)
+                let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+                let summary = crate::storage_view::Summary::of(&tree, &sorted, now_ms);
+                (tree, sorted, summary)
             });
             let elapsed = started.elapsed();
             Box::new(move |app: &mut App| match result {
-                Ok((tree, sorted)) => {
+                // Measured for a folder that is no longer the one shown (the scope changed).
+                _ if app.disk.root != root => {}
+                Ok((tree, sorted, summary)) => {
                     let t = &tree;
                     let advice = sorted.by_advice(t);
                     let notes = format!(
@@ -102,9 +157,11 @@ impl App {
                     gui::set_text(app.disk.status, &notes);
                     app.disk.tree = Some(Arc::new(tree));
                     app.disk.sorted = Some(Arc::new(sorted));
-                    app.disk.kind = None;
                     app.disk.current = 0;
                     app.disk.duplicates = None;
+                    app.disk.hidden.clear();
+                    app.storage_save(&root, &summary);
+                    app.disk.summary = Some(summary);
                     app.disk_render();
                     app.storage_refresh();
                 }
@@ -358,6 +415,19 @@ impl App {
                 }
             }
         }
+        if !self.disk.hidden.is_empty() {
+            let shown: Vec<bool> = map
+                .iter()
+                .map(|r| match r {
+                    DiskRow::Node(i, _) => !is_hidden(&t.path_of(*i), &self.disk.hidden),
+                    DiskRow::Path(p, _) => !is_hidden(p, &self.disk.hidden),
+                    DiskRow::Kind(_) | DiskRow::Info => true,
+                })
+                .collect();
+            let (mut a, mut b) = (shown.iter(), shown.iter());
+            map.retain(|_| *a.next().unwrap_or(&true));
+            rows.retain(|_| *b.next().unwrap_or(&true));
+        }
         let icons = map
             .iter()
             .map(|r| match r {
@@ -420,7 +490,16 @@ impl App {
 
     /// Selected rows become a reviewable cleanup plan (quarantine; nothing pre-selected).
     pub(crate) fn disk_cleanup(&mut self) {
-        let Some(t) = self.disk.tree.clone() else { return };
+        let Some(plan) = self.disk_selection_plan() else { return };
+        self.show_plan(plan, None);
+        // The index follows the changes through monitoring; measure again after removal.
+        self.disk.duplicates = None;
+        gui::set_text(self.disk.status, "After removing, press Analyse to measure again.");
+    }
+
+    /// The selected rows as a plan (nothing pre-selected), or `None` after saying why not.
+    fn disk_selection_plan(&self) -> Option<Plan> {
+        let t = self.disk.tree.clone()?;
         let mut items = Vec::new();
         for row in self.disk.table.selected_all() {
             match self.disk.rows.get(row) {
@@ -435,7 +514,7 @@ impl App {
         }
         if items.is_empty() {
             gui::info(self.hwnd, "Select files or folders in the list first (Contents, Where to free space, a kind's files, Largest, Empty folders, Temporary files or Duplicates).");
-            return;
+            return None;
         }
         if gui::combo_index(self.disk.view) == VIEW_DUPLICATES {
             // Never allow every copy of a group to be removed by accident: keep the first copy.
@@ -449,10 +528,165 @@ impl App {
                 }
             }
         }
-        let plan = Plan { application_id: None, application_name: "Disk cleanup".into(), mode: Mode::Standard, strategy: Strategy::Leftovers, items };
-        self.show_plan(plan, None);
-        // The index follows the changes through monitoring; measure again after removal.
-        self.disk.duplicates = None;
-        gui::set_text(self.disk.status, "After removing, press Analyse to measure again.");
+        Some(Plan { application_id: None, application_name: "Disk cleanup".into(), mode: Mode::Standard, strategy: Strategy::Leftovers, items })
+    }
+
+    /// Deletes the selected rows without a review page: now (to quarantine, restorable), or
+    /// when Windows next restarts (for files in use; not restorable). The rows leave the list
+    /// at once; the deletion waits its turn in the deletion queue.
+    pub(crate) fn disk_delete(&mut self, at_restart: bool) {
+        let Some(mut plan) = self.disk_selection_plan() else { return };
+        // Advanced mode allows deletion at restart. The plan holds only files and folders the
+        // user picked, so nothing else changes with the mode.
+        plan.mode = Mode::Advanced;
+        plan.application_name = if at_restart { "Disk: delete at restart" } else { "Disk: delete now" }.into();
+        for item in &mut plan.items {
+            item.selected = item.action != Action::Skip;
+        }
+        let targets: Vec<(String, u64)> = plan.selected().map(|i| (i.target.clone(), i.size.unwrap_or(0))).collect();
+        if targets.is_empty() {
+            gui::info(self.hwnd, "None of the selected items may be deleted here (the last copy of duplicates is always kept).");
+            return;
+        }
+        let bytes: u64 = targets.iter().map(|(_, b)| b).sum();
+        let what = if targets.len() == 1 { targets[0].0.clone() } else { format!("{} items", targets.len()) };
+        let question = if at_restart {
+            format!(
+                "Delete {what} ({}) when Windows next restarts?\n\nThis cannot be undone: they do not go to quarantine. Use it for files that are in use now.",
+                human(bytes)
+            )
+        } else {
+            format!(
+                "Delete {what} ({}) now?\n\nThey move to quarantine, and Removal › History can restore them. Files that are in use can be deleted at the next restart instead.",
+                human(bytes)
+            )
+        };
+        if !gui::confirm(self.hwnd, &question) {
+            return;
+        }
+        self.disk.hidden.extend(targets.iter().map(|(t, _)| PathBuf::from(t)));
+        self.disk_render();
+        let ahead = self.jobs.work.waiting();
+        let waiting = if ahead > 0 { format!(", after {ahead} earlier operation{}", if ahead == 1 { "" } else { "s" }) } else { String::new() };
+        gui::set_text(self.disk.status, &format!("Deleting {what} ({}){waiting}…", human(bytes)));
+        let (scope, data) = (self.scope.clone(), self.data_dir());
+        queue_then(
+            &self.jobs.work,
+            self.hwnd,
+            move |db| -> Result<Report, String> {
+                let db = db.map_err(str::to_owned)?;
+                let _com = wm_windows_api::shell::ComApartment::initialise().map_err(|e| e.to_string())?;
+                let paths = PathGuard::new(&scope, Some(&data)).map_err(|e| e.to_string())?;
+                let registry = RegistryGuard::new(&scope);
+                let ex = Executor { paths: &paths, registry: &registry, quarantine_root: data.join("Quarantine") };
+                let job = save_plan(db, &plan).map_err(|e| e.to_string())?;
+                if !at_restart {
+                    return ex.run(db, job).map_err(|e| e.to_string());
+                }
+                let ids: Vec<i64> = {
+                    let mut q = db.connection().prepare("SELECT id FROM removal_items WHERE job_id = ?1 AND approved = 1 ORDER BY id").map_err(|e| e.to_string())?;
+                    q.query_map([job], |r| r.get(0)).and_then(Iterator::collect).map_err(|e| e.to_string())?
+                };
+                let items = ids.into_iter().map(|id| ex.delete_at_restart(db, id).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+                Ok(Report { job_id: job, items, restart_required: true })
+            },
+            move |app, result| app.disk_deleted(result, &targets, at_restart),
+        );
+    }
+
+    fn disk_deleted(&mut self, result: Result<Report, String>, targets: &[(String, u64)], at_restart: bool) {
+        match result {
+            Err(e) => {
+                for (t, _) in targets {
+                    self.disk.hidden.remove(Path::new(t));
+                }
+                gui::set_text(self.disk.status, &format!("Nothing was deleted: {e}"));
+                gui::error(self.hwnd, &format!("Nothing was deleted: {e}"));
+            }
+            Ok(report) => {
+                let size_of = |t: &str| targets.iter().find(|(x, _)| x == t).map_or(0, |(_, b)| *b);
+                let d = summarise(&report.items, at_restart, size_of);
+                for p in &d.kept {
+                    self.disk.hidden.remove(p);
+                }
+                gui::set_text(self.disk.status, &format!("{} Sizes are updated by Analyse.", d.line));
+                self.log(Level::Info, "disk", &d.line);
+                if !d.retry.is_empty() {
+                    let mut names: Vec<&str> = d.retry.iter().take(8).map(|(_, t)| t.as_str()).collect();
+                    if d.retry.len() > 8 {
+                        names.push("…");
+                    }
+                    let ask = format!(
+                        "{} could not be deleted now (in use or access denied):\n{}\n\nDelete {} when Windows next restarts? This cannot be undone: they do not go to quarantine.",
+                        if d.retry.len() == 1 { "1 item".to_owned() } else { format!("{} items", d.retry.len()) },
+                        names.join("\n"),
+                        if d.retry.len() == 1 { "it" } else { "them" }
+                    );
+                    if gui::confirm(self.hwnd, &ask) {
+                        self.disk.hidden.extend(d.retry.iter().map(|(_, t)| PathBuf::from(t)));
+                        let ids: Vec<i64> = d.retry.iter().map(|(id, _)| *id).collect();
+                        self.executor_task("Delete at restart", move |ex, db| {
+                            let lines: Vec<String> = ids
+                                .iter()
+                                .map(|&id| match ex.delete_at_restart(db, id) {
+                                    Ok(r) => format!("{}: {}", r.target, r.message),
+                                    Err(e) => format!("Item {id}: {e}"),
+                                })
+                                .collect();
+                            Ok(lines.join("\n"))
+                        });
+                    }
+                }
+            }
+        }
+        self.disk_render();
+        self.refresh_history();
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    fn outcome(id: i64, target: &str, done: bool, problem: Option<Problem>) -> ItemOutcome {
+        ItemOutcome { item_id: id, kind: TargetKind::File, target: target.into(), done, problem, message: String::new() }
+    }
+
+    #[test]
+    fn a_deleted_folder_hides_what_is_inside_it_but_not_its_neighbours() {
+        let hidden: HashSet<PathBuf> = [PathBuf::from(r"C:\T\Cache")].into();
+        assert!(is_hidden(Path::new(r"C:\T\Cache"), &hidden));
+        assert!(is_hidden(Path::new(r"C:\T\Cache\a\b.bin"), &hidden));
+        assert!(!is_hidden(Path::new(r"C:\T\Cache2"), &hidden));
+        assert!(!is_hidden(Path::new(r"C:\T"), &hidden));
+        assert!(!is_hidden(Path::new(r"C:\T\x"), &HashSet::new()));
+    }
+
+    #[test]
+    fn deleting_now_offers_a_restart_only_for_what_a_restart_can_delete() {
+        let items = vec![
+            outcome(1, r"C:\T\a", true, None),
+            outcome(2, r"C:\T\b", false, Some(Problem::InUse { lockers: Vec::new() })),
+            outcome(3, r"C:\T\c", false, Some(Problem::Refused("outside the scope".into()))),
+            outcome(4, r"C:\T\d", false, Some(Problem::AccessDenied)),
+        ];
+        let d = summarise(&items, false, |t| if t.ends_with('a') { 2048 } else { 1 });
+        assert_eq!(d.gone, vec![PathBuf::from(r"C:\T\a")]);
+        assert_eq!(d.kept.len(), 3);
+        assert_eq!(d.retry, vec![(2, r"C:\T\b".to_owned()), (4, r"C:\T\d".to_owned())]);
+        assert!(d.line.starts_with("Deleted 1 of 4 items (2.0 KB)"), "{}", d.line);
+        assert!(d.line.ends_with("3 could not be deleted."), "{}", d.line);
+    }
+
+    #[test]
+    fn deleting_at_restart_keeps_scheduled_items_out_of_the_list() {
+        let mut scheduled = outcome(1, r"C:\T\a", false, None);
+        scheduled.message = "will be deleted when Windows restarts".into();
+        let items = vec![scheduled, outcome(2, r"C:\T\b", false, Some(Problem::Refused("needs Advanced".into())))];
+        let d = summarise(&items, true, |_| 10);
+        assert_eq!(d.gone, vec![PathBuf::from(r"C:\T\a")]);
+        assert_eq!(d.kept, vec![PathBuf::from(r"C:\T\b")]);
+        assert!(d.retry.is_empty());
+        assert!(d.line.starts_with("1 item (10 bytes) will be deleted when Windows restarts."), "{}", d.line);
     }
 }
